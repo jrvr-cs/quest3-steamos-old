@@ -40,7 +40,7 @@ The LED in the test: blue means the kernel started, green means USB is up, red m
 | Part | State |
 | --- | --- |
 | Kernel 5.10.252 and 272 drivers | Built from Meta's Quest 3 source. Starts; 127 drivers load in the test |
-| Display | Ported to the Quest 3's two 2064x2208 panels. Confirmed in the test: both eyes see one level picture with shift 144 and tilt 21.0 (the panels are mounted at an angle). SteamOS's desktop uses the same correction, not seen yet |
+| Display | Ported to the Quest 3's two 2064x2208 panels. Confirmed in the test: both eyes see one level picture with shift 144 and tilt 21.0 (the panels are mounted at an angle). SteamOS's desktop uses the same correction and shows in the lenses |
 | Lens correction | An estimate, not Meta's numbers. Adjustable, see below |
 | GPU | Works for Steam: Vulkan on Turnip (Adreno 740v3). The lens correction uses it too, about 6.5 ms a frame |
 | SteamOS desktop and Steam | Start. Steam's sign-in screen appears; nobody has signed in yet |
