@@ -1,5 +1,5 @@
 diff --git a/image/src/init/init b/image/src/init/init
-index c129045..704a4d0 100644
+index c129045..6b6905b 100644
 --- a/image/src/init/init
 +++ b/image/src/init/init
 @@ -1422,7 +1422,7 @@ fi
@@ -169,18 +169,44 @@ index c129045..704a4d0 100644
  cpu_blit() {
    pkill -x q2blit 2>/dev/null; sleep 0.3
    /usr/bin/q2blit $BA $XWD >>/tmp/q2-blit.log 2>&1 &
-@@ -5877,7 +5940,9 @@ def serve(fd, info):
+@@ -5379,8 +5442,14 @@ Q2VRDASH_EOF
+ import fcntl, mmap, os, struct, sys, time
+ 
+ OUT = []
++KLOG = [0]
+ def P(s=''):
+     print(s); OUT.append(s)
++    if KLOG[0] > 0 and s.startswith('kmsd: '):
++        KLOG[0] -= 1
++        try:
++            with open('/dev/kmsg', 'w') as f: f.write('q2-kms: ' + s[6:].replace('\n', ' | ')[-600:] + '\n')
++        except OSError: pass
+     if len(OUT) > 4000: OUT[2000:3000] = ['...']   # desk-440: q2kmsd runs for days; keep the start and the newest
+ LOGF = {'test': '/var/log/q2/kms-test.txt', 'serve': '/var/log/q2/kmsd.txt'}.get(sys.argv[1] if len(sys.argv) > 1 else '', '/var/log/q2/kms.txt')
+ def save(sync=True):   # sync=False: no wait for the flash - from the display loop while VR frames are due
+@@ -5434,7 +5503,9 @@ def getprops(fd, obj, otype):
+         res[name] = (pid, val)
+     return res
+ 
++ALWAYS = {}   # Quest 3: the driver sorts four planes into left and right only when the connector is in the same commit
+ def atomic(fd, objprops, flags):
++    objprops = {**ALWAYS, **objprops}
+     # DRM_IOCTL_MODE_ATOMIC 0xBC: flags, count_objs, objs_ptr, count_props_ptr, props_ptr, prop_values_ptr, reserved, user_data
+     import ctypes
+     objs = list(objprops.keys())
+@@ -5877,7 +5948,10 @@ def serve(fd, info):
      def fail(why):
          P('kmsd: NOT taking over: %s' % why); save()
          open('/run/q2kms.failed', 'w').write(why + '\n'); sys.exit(2)
 -    con = next((c for c in info['cons'] if c['conn'] == 1 and any((m['hdisplay'], m['vdisplay']) == (1920, 3664) for m in c['modes'])), None)   # the 3S lists a virtual one first
 +    quest3 = os.path.exists('/opt/q3s/quest3')
 +    W, H = (4128, 2208) if quest3 else (1920, 3664)
++    if quest3: KLOG[0] = 400
 +    con = next((c for c in info['cons'] if c['conn'] == 1 and any((m['hdisplay'], m['vdisplay']) == (W, H) for m in c['modes'])), None)   # the 3S lists a virtual one first
      crtc = info['crtcs'][0] if info['crtcs'] else 0
      if not con: fail('no connected display (crtc %d)' % crtc)
      q3s = os.path.exists('/etc/q3s')   # another display engine: its registers are not read, the mode is set by us
-@@ -5885,13 +5950,13 @@ def serve(fd, info):
+@@ -5885,13 +5959,13 @@ def serve(fd, info):
      if modeset:
          # kexec: nothing handed the lit panel over (no cont-splash), so the CRTC is off - switch it on ourselves
          # with the panel's own 90 Hz mode (DSI-1 lists 120/90/72/60; never anything else)
@@ -197,7 +223,7 @@ index c129045..704a4d0 100644
      try:
          en, ht, vt = (1, 432, 4916) if modeset else intf_timing()
      except Exception as e:
-@@ -5938,10 +6003,9 @@ def serve(fd, info):
+@@ -5938,10 +6012,9 @@ def serve(fd, info):
          while not os.path.exists('/run/q2kms.go'):
              if os.path.exists('/run/q2kms.giveup'): fail('the desktop stopped waiting')
              time.sleep(0.05)
@@ -209,7 +235,15 @@ index c129045..704a4d0 100644
      off = struct.unpack_from('<Q', ioctl(fd, IOWR(0xB3, 16), struct.pack('<IIQ', handle, 0, 0)), 8)[0]
      mm = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=off)
      try:   # start with the desktop frame the GPU warp left, else black
-@@ -6011,22 +6075,25 @@ def serve(fd, info):
+@@ -5998,6 +6071,7 @@ def serve(fd, info):
+         blob = struct.unpack_from('<I', ioctl(fd, IOWR(0xBD, 16), struct.pack('<QII', ctypes.addressof(rb), 68, 0)), 12)[0]
+         switch_on = {crtc: [(cp['MODE_ID'][0], blob), (cp['ACTIVE'][0], 1)],
+                      con['id']: [(getprops(fd, con['id'], 0xc0c0c0c0)['CRTC_ID'][0], crtc)]}
++        if quest3: ALWAYS[con['id']] = switch_on[con['id']]
+     else:
+         try:
+             ioctl(fd, IOWR(0xA2, 104), struct.pack('<QIIIIIII', ctypes.addressof(conarr), 1, crtc, fb, 0, 0, 0, 1) + mraw)
+@@ -6011,22 +6085,25 @@ def serve(fd, info):
      if q3s:
          ids = sorted(p['id'] for p in info['planes'] if p['poss'] & (1 << info['crtcs'].index(crtc)) and 'SRC_X' in p['props'])
          pairs = [(a, b) for a in ids for b in ids if a < b][:40]
@@ -244,7 +278,7 @@ index c129045..704a4d0 100644
      try:
          if q3s: raise OSError('not read on a Quest 3S')
          en, ht, vt = intf_timing()
-@@ -6057,7 +6124,7 @@ def serve(fd, info):
+@@ -6057,7 +6134,7 @@ def serve(fd, info):
      open('/run/q2kms.ready', 'w').write('-K %s\n' % sp)
      P('kmsd: ready - q2blit -K %s draws into the scanout buffer (%s)' % (sp, 'split' if split else 'one plane')); save()
      try:
@@ -253,7 +287,7 @@ index c129045..704a4d0 100644
      except Exception:
          pass
      # desk-160: zero-copy VR.  The VR display layer (inside vrcompositor) gets VRN extra scanout buffers as dma-bufs,
-@@ -6074,12 +6141,12 @@ def serve(fd, info):
+@@ -6074,12 +6151,12 @@ def serve(fd, info):
      # free for the GPU).  The compositor then draws its final (lens-distorted) image with fewer pixels - that pass was
      # 7 million pixels per frame.  Which planes can scale is tested here (TEST_ONLY commits: nothing is changed).
      def pair_req(pair, fbid, sw, sh):
@@ -270,7 +304,7 @@ index c129045..704a4d0 100644
              if 'zpos' in pp: d[pid].append((pp['zpos'][0], 0))
          return d
      def off_req(pair, keep=()):
-@@ -6091,19 +6158,20 @@ def serve(fd, info):
+@@ -6091,19 +6168,20 @@ def serve(fd, info):
      scale_pair = None
      if split:
          try:
@@ -296,7 +330,7 @@ index c129045..704a4d0 100644
              drop_fbs([[th, tfb, -1]])   # was only tested with, never shown (16 MB)
          except OSError as e:
              P('kmsd: scaling test: %s' % e)
-@@ -6172,8 +6240,7 @@ def serve(fd, info):
+@@ -6172,8 +6250,7 @@ def serve(fd, info):
              req = pair_req(vr['pair'], vr['fbs'][k], vr['w'], vr['h'])
              req.update(off_req(split, keep=vr['pair']))
          else:
@@ -306,7 +340,7 @@ index c129045..704a4d0 100644
          atomic(fd, req, flags)
          vr['first'] = False
      def vr_end(why):
-@@ -6237,7 +6304,7 @@ def serve(fd, info):
+@@ -6237,7 +6314,7 @@ def serve(fd, info):
          if kind == 'desktop' and vcl and vr and vr.get('kind') == 'vr':
              c.sendall(b'BUSY\n'); c.close(); return
          if load and kind == 'vr': load_until = min(load_until, time.monotonic() + 20)   # its first picture ends the loading picture
@@ -315,7 +349,7 @@ index c129045..704a4d0 100644
              c.sendall(b'NOVR\n'); c.close(); P('kmsd: VR display %dx%d refused' % (w, h)); return
          pair = split if (w, h) == (W, H) else scale_pair
          if not pair:
-@@ -6256,7 +6323,7 @@ def serve(fd, info):
+@@ -6256,7 +6333,7 @@ def serve(fd, info):
          socket.send_fds(c, [('VRBUF %d %d %d %d %d\n' % (VRN, w, h, pitch_, size_)).encode()], [m[2] for m in made])
          vcl = c; vr = dict(pair=pair, w=w, h=h, fbs=fbs_, first=True, kind=kind)
          if kind == 'vr': desk_blit(True)

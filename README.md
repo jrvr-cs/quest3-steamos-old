@@ -2,7 +2,7 @@
 
 An experimental port of Valve's Steam Frame SteamOS to the Quest 3 (`eureka`). The kernel and startup system are loaded with `fastboot boot`, and SteamOS's disk stays on the PC and reaches the headset over the USB cable. Nothing is flashed.
 
-> **Status, 2026-12-29: SteamOS and Steam start on a Quest 3.** Steam's sign-in screen runs at about 60 pictures a second in the PC window, drawn by the headset's GPU. The first try showed stripes in the lenses, because the desktop fell back to the 3S's CPU drawing; that is changed and not tested yet.
+> **Status, 2026-12-29: SteamOS and Steam start on a Quest 3.** Steam's sign-in screen runs at about 60 pictures a second in the PC window, drawn by the headset's GPU. Nothing readable has appeared in the lenses yet. The first try showed stripes (CPU drawing in the 3S layout), the second a black screen (the display driver refused every frame that did not name the connector). Both causes are changed; the last change is tested against a copy of the driver's rule, not on a headset.
 
 ## What it does to the headset
 
