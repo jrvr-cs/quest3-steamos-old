@@ -72,7 +72,7 @@ jobs:
         run: |
           mkdir programs
           aarch64-linux-gnu-gcc -O2 -static -o programs/q3serve src/q3serve.c
-          aarch64-linux-gnu-gcc -O2 -static -o programs/q3nbd upstream/quest3s/q3nbd.c
+          aarch64-linux-gnu-gcc -D_GNU_SOURCE -O2 -static -o programs/q3nbd upstream/quest3s/q3nbd.c
           aarch64-linux-gnu-gcc -O2 -static -o programs/qscreen upstream/qscreen/qscreen.c
           sh src/android/build.sh upstream/quest3s/q3stone.c programs/q3stone
 
