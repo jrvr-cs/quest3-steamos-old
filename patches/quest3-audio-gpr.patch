@@ -1,0 +1,49 @@
+diff --git a/techpack/audio/ipc/gpr-lite.c b/techpack/audio/ipc/gpr-lite.c
+--- a/techpack/audio/ipc/gpr-lite.c
++++ b/techpack/audio/ipc/gpr-lite.c
+@@ -527,6 +527,14 @@
+ 		return ret;
+ 	}
+ 
++	/*
++	 * The ADSP opens this RPMsg channel after boot. On a RAM boot,
++	 * the GPR notifier can register after the initial ADSP-up event,
++	 * but SPF queries APM as soon as its child device probes.
++	 */
++	if (gpr_priv->dest_domain_id == GPR_DOMAIN_ADSP)
++		gpr_set_q6_state(GPR_SUBSYS_LOADED);
++
+ 	of_register_gpr_devices(dev);
+ 
+ 	INIT_WORK(&gpr_priv->notifier_reg_work, gpr_notifier_register);
+@@ -557,6 +565,9 @@
+ static void gpr_remove(struct rpmsg_device *rpdev)
+ {
+ 	struct device *dev = &rpdev->dev;
++
++	if (gpr_priv->dest_domain_id == GPR_DOMAIN_ADSP)
++		gpr_set_q6_state(GPR_SUBSYS_DOWN);
+ 
+ 	wakeup_source_unregister(gpr_priv->wsource);
+ 	snd_event_client_deregister(&rpdev->dev);
+diff --git a/techpack/audio/dsp/spf-core.c b/techpack/audio/dsp/spf-core.c
+--- a/techpack/audio/dsp/spf-core.c
++++ b/techpack/audio/dsp/spf-core.c
+@@ -115,7 +115,7 @@
+ static bool __spf_core_is_apm_ready(struct spf_core *core)
+ {
+ 	struct gpr_device *adev = core->adev;
+-	struct gpr_pkt pkt;
++	struct gpr_pkt pkt = { 0 };
+ 	int rc;
+ 	bool ret = false;
+ 
+@@ -201,7 +201,7 @@
+ {
+ 	int rc = 0;
+ 	struct spf_core *core;
+-	struct gpr_pkt pkt;
++	struct gpr_pkt pkt = { 0 };
+ 	struct gpr_device *adev = NULL;
+ 
+ 	if (!spf_core_priv)

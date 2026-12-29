@@ -442,6 +442,29 @@ def test_head_calibration():
     assert cal["snapped"](*slanted) == slanted
 
 
+def test_syncboss_fifo():
+    tracker = installed("q3sheadtrack")
+    parser = tracker[tracker.index("def syncboss_records("):tracker.index("def samples(")]
+    scope = {}
+    exec(parser, scope)
+    decode = scope["syncboss_records"]
+    imu = struct.pack("<Q7f", 123456, 0, 1, 0, 0, 0, 0, 0)
+    for version, length in ((2, 12), (3, 21)):
+        header = bytes((version, length, 0)) + bytes(length - 3)
+        driver = bytes((version, length, 1)) + bytes(length - 3)
+        packet = header + bytes((0x50, 0, len(imu))) + imu
+        status = header + bytes((0x55, 0, 1, 0))
+        assert list(decode(packet + driver + bytes(8) + status + packet)) == [
+            (0x50, imu), (0x55, b"\0"), (0x50, imu)
+        ]
+        for bad in (b"\x01\x0c\0", packet[:-1], driver + bytes(7)):
+            try:
+                list(decode(bad))
+            except ValueError:
+                continue
+            raise AssertionError("accepted a malformed SyncBoss record")
+
+
 def test_head_tracking():
     tracker, warp = installed("q3sheadtrack"), installed("q3sgpuwarp")
     head = {"time": time, "mmap": mmap, "struct": struct, "math": math, "log": lambda text: None}

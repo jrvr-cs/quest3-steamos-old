@@ -1,5 +1,5 @@
 diff --git a/image/src/init/init b/image/src/init/init
-index c129045..6c1077e 100644
+index c129045..89f6390 100644
 --- a/image/src/init/init
 +++ b/image/src/init/init
 @@ -1422,7 +1422,7 @@ fi
@@ -289,7 +289,26 @@ index c129045..6c1077e 100644
      open(TRIG + sys.argv[1], 'w').close()
      sys.exit(0)
  
-@@ -4002,6 +4115,7 @@ if not FAKE:
+@@ -3967,6 +4080,7 @@ os.ftruncate(fd, 4096); os.fchmod(fd, 0o644)
+ import mmap
+ pm = mmap.mmap(fd, 4096)
+ seq = 0
++if QUEST3: struct.pack_into('<8d', pm, 128, *([0.0] * 8))
+ def publish(q, w, t):
+     global seq
+     seq += 1; struct.pack_into('<I', pm, 0, seq)          # odd: writing
+@@ -3982,7 +4096,9 @@ def wr(p, v):
+     except Exception as e:
+         log('warn %s: %s' % (p, e))
+ wr('/sys/class/firmware/timeout', 1)
+-wr(C + 'transaction_length', 248); wr(C + 'transaction_period_us', 1000); wr(C + 'minimum_time_between_transactions_us', 500)
++wr(C + 'transaction_length', 248)
++if not QUEST3: wr(C + 'transaction_period_us', 1000)
++wr(C + 'minimum_time_between_transactions_us', 500)
+ FAKE = os.environ.get('Q2HT_FAKE')   # test hook: synthetic IMU (up axis -x, yaw 90 deg/s for 1 s after 2 s)
+ try:
+     if FAKE: raise StopIteration
+@@ -4002,6 +4118,7 @@ if not FAKE:
  # command; it does not acquire image pixels. This process remains the sole
  # SyncBoss owner.
  def _camera_enabled():
@@ -297,7 +316,107 @@ index c129045..6c1077e 100644
      if 'Q2HT_CAMERA' in os.environ:
          return os.environ.get('Q2HT_CAMERA', '').strip() == '1'
      try:
-@@ -4362,7 +4476,23 @@ def to_head(v, m):
+@@ -4292,26 +4409,66 @@ def fake_samples():
+         else:                                          # worn upright, turns left 90 deg between 3 and 4 s
+             yaw = 90.0 if 3.0 <= ts < 4.0 else 0.0
+             yield t, (1.0, 0.0, 0.0), (yaw, 0.0, 0.0)   # Quest 2 mounting: IMU +x = up
++def syncboss_records(data):
++    """Decode whole FIFO records returned by one Quest 3 read."""
++    pos = 0
++    while pos < len(data):
++        # linux/syncboss.h: versions 2 and 3 prefix the MCU packet with a
++        # packed 12- or 21-byte driver header. Earlier ports used raw packets.
++        if len(data) - pos < 3:
++            raise ValueError('truncated SyncBoss driver header')
++        version, length, from_driver = data[pos:pos + 3]
++        if {2: 12, 3: 21}.get(version) != length or from_driver not in (0, 1):
++            raise ValueError('unexpected SyncBoss driver header %s' % data[pos:pos + 3].hex())
++        pos += length
++        if from_driver:
++            if len(data) - pos < 8:
++                raise ValueError('truncated SyncBoss driver message')
++            pos += 8
++            continue
++        if len(data) - pos < 3:
++            raise ValueError('truncated SyncBoss packet header')
++        kind, sequence, size = data[pos:pos + 3]
++        pos += 3
++        if len(data) - pos < size:
++            raise ValueError('truncated SyncBoss packet')
++        yield kind, data[pos:pos + size]
++        pos += size
++
++def raw_syncboss_records(data):
++    """Decode complete packets and return any remainder to the caller."""
++    packets = []
++    pos = 0
++    while len(data) - pos >= 3:
++        kind, sequence, size = data[pos:pos + 3]
++        end = pos + 3 + size
++        if end > len(data):
++            break
++        packets.append((kind, data[pos + 3:end]))
++        pos = end
++    return packets, data[pos:]
++
+ def samples():
+     """yield (t_s, acc_g[3], gyro_dps[3]) from the SyncBoss stream"""
+     if FAKE:
+         yield from fake_samples(); return
+     buf = b''
+-    last = time.time(); n = 0; tlog = time.time(); seen = {}
++    n = 0; tlog = time.monotonic(); seen = {}
++    next_enable = tlog + 5
+     while True:
+         r, _, _ = select.select([st], [], [], 1.0)
+         if not r:
+-            if time.time() - last > 5:
+-                log('no IMU data for 5 s (record types seen: %s) - re-sending IMU enable' % seen); last = time.time()
+-                try: os.write(cmd, bytes([0x6e, 1, 0]))
+-                except Exception: pass
+-            continue
+-        buf += os.read(st, 65536)
+-        while len(buf) >= 3:
+-            ty, _s, l = buf[0], buf[1], buf[2]
+-            if len(buf) < 3 + l:
+-                break
+-            d = buf[3:3 + l]; buf = buf[3 + l:]
++            packets = ()
++        else:
++            data = os.read(st, 65536)
++            if not data:
++                raise OSError('SyncBoss closed its stream')
++            if QUEST3:
++                packets = syncboss_records(data)
++            else:
++                packets, buf = raw_syncboss_records(buf + data)
++        for ty, d in packets:
++            l = len(d)
+             seen[ty] = seen.get(ty, 0) + 1
+             if ty in (0x8f, 0x90, 0x93):
+                 try: ctl_packet(ty, d)
+@@ -4322,10 +4479,17 @@ def samples():
+             if ty == 0x50 and l == 36:
+                 ts = struct.unpack_from('<Q', d, 0)[0]
+                 f = struct.unpack_from('<7f', d, 8)
+-                last = time.time(); n += 1
++                next_enable = time.monotonic() + 5; n += 1
+                 yield ts, f[0:3], f[3:6]
+-        if time.time() - tlog > 10:
+-            log('IMU %d samples/s, stream packet types %s' % (n // 10, ' '.join('%02x:%d' % kv for kv in sorted(seen.items())))); n = 0; tlog = time.time(); seen = {}
++        now = time.monotonic()
++        if now >= next_enable:
++            log('no IMU data for 5 s; re-sending IMU enable')
++            next_enable = now + 5
++            try: os.write(cmd, bytes([0x6e, 1, 0]))
++            except OSError as e: log('IMU enable: %s' % e)
++        if now - tlog >= 10:
++            log('IMU %d samples/s, stream packet types %s' % (n / (now - tlog), ' '.join('%02x:%d' % kv for kv in sorted(seen.items()))))
++            n = 0; tlog = now; seen = {}
+             ctl_stats()
+
+ # ---- quaternion helpers (w, x, y, z) ----
+@@ -4362,7 +4526,23 @@ def to_head(v, m):
  DEFAULT = ((1, 0, 0), (0, 0, 1))
  ORIENTS = [DEFAULT] + [(u, f) for u in AX for f in AX if sum(x*y for x, y in zip(u, f)) == 0 and (u, f) != DEFAULT]
  MAPF = '/var/lib/q2/imu_map2'
@@ -321,7 +440,7 @@ index c129045..6c1077e 100644
      u, f = ORIENTS[i % len(ORIENTS)]; return (cross(f, u), u, f)
  state = {'k': 0, 'recenter': False, 'remap': False}
  try:
-@@ -4391,7 +4521,7 @@ def _on_term(*a):
+@@ -4391,7 +4571,7 @@ def _on_term(*a):
  
  signal.signal(signal.SIGTERM, _on_term)
  signal.signal(signal.SIGINT, _on_term)
@@ -330,7 +449,7 @@ index c129045..6c1077e 100644
      try: os.unlink(TRIG + f)
      except Exception: pass
  # look-ahead: the published orientation is predicted this far ahead (gyro rate x time) to hide the display delay;
-@@ -4409,6 +4539,12 @@ def poll_triggers():
+@@ -4409,6 +4589,12 @@ def poll_triggers():
              try:
                  os.makedirs(os.path.dirname(PREDF), exist_ok=True); open(PREDF, 'w').write('%d\n' % state['pred'])
              except Exception: pass
@@ -343,7 +462,7 @@ index c129045..6c1077e 100644
      if os.path.exists(TRIG + 'recenter'):
          os.unlink(TRIG + 'recenter'); state['recenter'] = True
      if os.path.exists(TRIG + 'next'):
-@@ -4503,7 +4639,7 @@ log('calibrated from %d samples: accel %+.2f %+.2f %+.2f g ; gyro bias %+.2f %+.
+@@ -4503,7 +4689,7 @@ log('calibrated from %d samples: accel %+.2f %+.2f %+.2f g ; gyro bias %+.2f %+.
      % (n, acc_m[0], acc_m[1], acc_m[2], bias[0], bias[1], bias[2], state['k'], axes_str(M),
         '' if level else ' ; headset not upright (lying down?) - will recenter once it is worn'))
  pending_auto = not level; level_t = 0.0
@@ -352,7 +471,7 @@ index c129045..6c1077e 100644
  
  # initial orientation: tilt from gravity, yaw 0
  def tilt_quat(acc_head):
-@@ -4514,13 +4650,14 @@ def tilt_quat(acc_head):
+@@ -4514,13 +4700,14 @@ def tilt_quat(acc_head):
      return (math.cos(ang / 2), ax[0]*math.sin(ang / 2), ax[1]*math.sin(ang / 2), ax[2]*math.sin(ang / 2))
  q = tilt_quat(to_head(acc_m, M))
  BW = dict(n=0, t=0.0, s=[0.0, 0.0, 0.0], q=[0.0, 0.0, 0.0], moving=False, fixed=cal_ok, far=[], saved=time.time())
@@ -368,7 +487,7 @@ index c129045..6c1077e 100644
          log('mounting #%d now: head axes %s' % (state['k'], axes_str(M)))
      if state['recenter']:
          state['recenter'] = False
-@@ -4600,6 +4737,9 @@ for t, a, g in gen:
+@@ -4600,6 +4787,9 @@ for t, a, g in gen:
              if ang > 1e-9:
                  sn = math.sin(ang / 2) / (ang / pdt)
                  qp = qnorm(qmul(q, (math.cos(ang / 2), wf[0]*sn, wf[1]*sn, wf[2]*sn)))
@@ -378,7 +497,7 @@ index c129045..6c1077e 100644
          publish(qp, wf, now); HEAD['q'] = q        # desk-223: SteamVR predicts from this rate: the lightly smoothed one
      if now - tstat > 10:
          tstat = now
-@@ -5379,8 +5519,14 @@ Q2VRDASH_EOF
+@@ -5379,8 +5569,14 @@ Q2VRDASH_EOF
  import fcntl, mmap, os, struct, sys, time
  
  OUT = []
@@ -393,7 +512,7 @@ index c129045..6c1077e 100644
      if len(OUT) > 4000: OUT[2000:3000] = ['...']   # desk-440: q2kmsd runs for days; keep the start and the newest
  LOGF = {'test': '/var/log/q2/kms-test.txt', 'serve': '/var/log/q2/kmsd.txt'}.get(sys.argv[1] if len(sys.argv) > 1 else '', '/var/log/q2/kms.txt')
  def save(sync=True):   # sync=False: no wait for the flash - from the display loop while VR frames are due
-@@ -5434,7 +5580,9 @@ def getprops(fd, obj, otype):
+@@ -5434,7 +5630,9 @@ def getprops(fd, obj, otype):
          res[name] = (pid, val)
      return res
  
@@ -403,7 +522,7 @@ index c129045..6c1077e 100644
      # DRM_IOCTL_MODE_ATOMIC 0xBC: flags, count_objs, objs_ptr, count_props_ptr, props_ptr, prop_values_ptr, reserved, user_data
      import ctypes
      objs = list(objprops.keys())
-@@ -5877,7 +6025,10 @@ def serve(fd, info):
+@@ -5877,7 +6075,10 @@ def serve(fd, info):
      def fail(why):
          P('kmsd: NOT taking over: %s' % why); save()
          open('/run/q2kms.failed', 'w').write(why + '\n'); sys.exit(2)
@@ -415,7 +534,7 @@ index c129045..6c1077e 100644
      crtc = info['crtcs'][0] if info['crtcs'] else 0
      if not con: fail('no connected display (crtc %d)' % crtc)
      q3s = os.path.exists('/etc/q3s')   # another display engine: its registers are not read, the mode is set by us
-@@ -5885,13 +6036,13 @@ def serve(fd, info):
+@@ -5885,13 +6086,13 @@ def serve(fd, info):
      if modeset:
          # kexec: nothing handed the lit panel over (no cont-splash), so the CRTC is off - switch it on ourselves
          # with the panel's own 90 Hz mode (DSI-1 lists 120/90/72/60; never anything else)
@@ -432,7 +551,7 @@ index c129045..6c1077e 100644
      try:
          en, ht, vt = (1, 432, 4916) if modeset else intf_timing()
      except Exception as e:
-@@ -5938,10 +6089,9 @@ def serve(fd, info):
+@@ -5938,10 +6139,9 @@ def serve(fd, info):
          while not os.path.exists('/run/q2kms.go'):
              if os.path.exists('/run/q2kms.giveup'): fail('the desktop stopped waiting')
              time.sleep(0.05)
@@ -444,7 +563,7 @@ index c129045..6c1077e 100644
      off = struct.unpack_from('<Q', ioctl(fd, IOWR(0xB3, 16), struct.pack('<IIQ', handle, 0, 0)), 8)[0]
      mm = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=off)
      try:   # start with the desktop frame the GPU warp left, else black
-@@ -5998,6 +6148,7 @@ def serve(fd, info):
+@@ -5998,6 +6198,7 @@ def serve(fd, info):
          blob = struct.unpack_from('<I', ioctl(fd, IOWR(0xBD, 16), struct.pack('<QII', ctypes.addressof(rb), 68, 0)), 12)[0]
          switch_on = {crtc: [(cp['MODE_ID'][0], blob), (cp['ACTIVE'][0], 1)],
                       con['id']: [(getprops(fd, con['id'], 0xc0c0c0c0)['CRTC_ID'][0], crtc)]}
@@ -452,7 +571,7 @@ index c129045..6c1077e 100644
      else:
          try:
              ioctl(fd, IOWR(0xA2, 104), struct.pack('<QIIIIIII', ctypes.addressof(conarr), 1, crtc, fb, 0, 0, 0, 1) + mraw)
-@@ -6011,22 +6162,25 @@ def serve(fd, info):
+@@ -6011,22 +6212,25 @@ def serve(fd, info):
      if q3s:
          ids = sorted(p['id'] for p in info['planes'] if p['poss'] & (1 << info['crtcs'].index(crtc)) and 'SRC_X' in p['props'])
          pairs = [(a, b) for a in ids for b in ids if a < b][:40]
@@ -487,7 +606,7 @@ index c129045..6c1077e 100644
      try:
          if q3s: raise OSError('not read on a Quest 3S')
          en, ht, vt = intf_timing()
-@@ -6057,7 +6211,7 @@ def serve(fd, info):
+@@ -6057,7 +6261,7 @@ def serve(fd, info):
      open('/run/q2kms.ready', 'w').write('-K %s\n' % sp)
      P('kmsd: ready - q2blit -K %s draws into the scanout buffer (%s)' % (sp, 'split' if split else 'one plane')); save()
      try:
@@ -496,7 +615,7 @@ index c129045..6c1077e 100644
      except Exception:
          pass
      # desk-160: zero-copy VR.  The VR display layer (inside vrcompositor) gets VRN extra scanout buffers as dma-bufs,
-@@ -6074,12 +6228,12 @@ def serve(fd, info):
+@@ -6074,12 +6278,12 @@ def serve(fd, info):
      # free for the GPU).  The compositor then draws its final (lens-distorted) image with fewer pixels - that pass was
      # 7 million pixels per frame.  Which planes can scale is tested here (TEST_ONLY commits: nothing is changed).
      def pair_req(pair, fbid, sw, sh):
@@ -513,7 +632,7 @@ index c129045..6c1077e 100644
              if 'zpos' in pp: d[pid].append((pp['zpos'][0], 0))
          return d
      def off_req(pair, keep=()):
-@@ -6091,19 +6245,20 @@ def serve(fd, info):
+@@ -6091,19 +6295,20 @@ def serve(fd, info):
      scale_pair = None
      if split:
          try:
@@ -539,7 +658,7 @@ index c129045..6c1077e 100644
              drop_fbs([[th, tfb, -1]])   # was only tested with, never shown (16 MB)
          except OSError as e:
              P('kmsd: scaling test: %s' % e)
-@@ -6172,8 +6327,7 @@ def serve(fd, info):
+@@ -6172,8 +6377,7 @@ def serve(fd, info):
              req = pair_req(vr['pair'], vr['fbs'][k], vr['w'], vr['h'])
              req.update(off_req(split, keep=vr['pair']))
          else:
@@ -549,7 +668,7 @@ index c129045..6c1077e 100644
          atomic(fd, req, flags)
          vr['first'] = False
      def vr_end(why):
-@@ -6237,7 +6391,7 @@ def serve(fd, info):
+@@ -6237,7 +6441,7 @@ def serve(fd, info):
          if kind == 'desktop' and vcl and vr and vr.get('kind') == 'vr':
              c.sendall(b'BUSY\n'); c.close(); return
          if load and kind == 'vr': load_until = min(load_until, time.monotonic() + 20)   # its first picture ends the loading picture
@@ -558,7 +677,7 @@ index c129045..6c1077e 100644
              c.sendall(b'NOVR\n'); c.close(); P('kmsd: VR display %dx%d refused' % (w, h)); return
          pair = split if (w, h) == (W, H) else scale_pair
          if not pair:
-@@ -6256,7 +6410,7 @@ def serve(fd, info):
+@@ -6256,7 +6460,7 @@ def serve(fd, info):
          socket.send_fds(c, [('VRBUF %d %d %d %d %d\n' % (VRN, w, h, pitch_, size_)).encode()], [m[2] for m in made])
          vcl = c; vr = dict(pair=pair, w=w, h=h, fbs=fbs_, first=True, kind=kind)
          if kind == 'vr': desk_blit(True)
@@ -567,6 +686,15 @@ index c129045..6c1077e 100644
      blanked = False   # q2sleep standby: planes disabled, CRTC/mode kept active (no DSI off/on, no timing change)
      def blank_panel():
          nonlocal blanked, pending, queued, onscreen, hz_req
+@@ -7674,7 +7878,7 @@ Q2PK_EOF
+   # charger driver's estimate) and "bq27z561-0" (the fuel-gauge chip measuring the cell - the accurate one), so UPower
+   # and Steam listed two batteries.  UPower alone is kept from reading the charger driver's node; charging is untouched.
+   QB=$(readlink -f /sys/class/power_supply/battery 2>/dev/null)
+-  if [ -n "$QB" ] && [ -e /sys/class/power_supply/bq27z561-0 ]; then
++  if [ ! -e /etc/quest3 ] && [ -n "$QB" ] && [ -e /sys/class/power_supply/bq27z561-0 ]; then
+     mkdir -p $NR/etc/systemd/system/upower.service.d
+     printf '[Service]\nInaccessiblePaths=-%s\n' "$QB" > $NR/etc/systemd/system/upower.service.d/q2-onebattery.conf
+   fi
 diff --git a/qscreen/qscreen.c b/qscreen/qscreen.c
 index f81fce2..da0d6d9 100644
 --- a/qscreen/qscreen.c
@@ -867,30 +995,56 @@ index f81fce2..da0d6d9 100644
  		infd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
  		if (infd < 0) { perror("/dev/kmsg"); return 1; }
 diff --git a/quest3s/hardware.sh b/quest3s/hardware.sh
-index 12ff573..b2f9e68 100644
+index 12ff573..16a9a47 100644
 --- a/quest3s/hardware.sh
 +++ b/quest3s/hardware.sh
-@@ -1,5 +1,19 @@
+@@ -1,5 +1,45 @@
  #!/bin/sh
  # /opt/q3s/hardware (q3s-hardware.service): battery, Wi-Fi and Bluetooth.
 +if [ -e /opt/q3s/quest3 ]; then ( n=0; while :; do
-+  U=/sys/class/power_supply/usb
-+  if [ -e $U/input_current_limit ]; then   # the ADSP's charger starts at 100 mA; a PC gives 900 mA on USB 3, 500 mA on USB 2
-+    case $(cat /sys/class/udc/*/current_speed) in super*) want=900000 ;; high-speed) want=500000 ;; *) want= ;; esac
-+    have=$(cat $U/input_current_limit)
-+    [ -z "$want" ] || [ "${have:-0}" = $want ] || {
-+      echo $want > $U/input_current_limit; now="USB $(cat /sys/class/udc/*/current_speed), limit $have, asked for $want uA, now $(cat $U/input_current_limit)"
-+      [ "$now" = "$said" ] || { said=$now; echo "q3s-power: $now" > /dev/kmsg; }
-+    }
++  PS=/sys/class/power_supply
++  U=$PS/usb
++  # The PMIC battery appears only after ADSP boot. Hide that duplicate from
++  # UPower once it exists so the desktop keeps the fuel gauge and USB source.
++  if [ -z "$filtered" ] && [ -r "$PS/bq27z561-0/capacity" ] && [ -r "$PS/battery/capacity" ]; then
++    reported=$(readlink -f "$PS/battery")
++    if [ -d "$reported" ]; then
++      dropin=/run/systemd/system/upower.service.d
++      mkdir -p "$dropin"
++      if printf '[Service]\nInaccessiblePaths=-%s\n' "$reported" > "$dropin/90-quest3-battery.conf"; then
++        systemctl daemon-reload && systemctl --no-block try-restart upower.service && filtered=1
++      fi
++    fi
 +  fi
++  speed=$(cat /sys/class/udc/*/current_speed 2>/dev/null)
++  # Raise the initial SDP limit only on an enumerated data port. Leave
++  # USB-C/PD and charging ports at the limit negotiated by the charger.
++  case $(cat "$U/usb_type" 2>/dev/null) in
++    *'[SDP]'*|SDP)
++      case "$speed" in super*) want=900000 ;; high-speed) want=500000 ;; *) want= ;; esac
++      have=$(cat "$U/input_current_limit" 2>/dev/null)
++      case "$have" in
++        ''|*[!0-9]*) ;;
++        *) if [ -n "$want" ] && [ "$have" -lt "$want" ] && [ "$(cat /sys/class/udc/*/state 2>/dev/null)" = configured ]; then
++             if printf '%s\n' "$want" > "$U/input_current_limit"; then
++               echo "q3s-power: USB $speed, input limit $(cat "$U/input_current_limit") uA" > /dev/kmsg
++             fi
++           fi ;;
++      esac ;;
++  esac
 +  n=$((n + 1)); [ $((n % 6)) = 1 ] || { sleep 10; continue; }
++  online=0
++  for p in "$U" "$PS"/ucsi-source-psy-*; do
++    case $(cat "$p/online" 2>/dev/null) in 1|2) online=1; break ;; esac
++  done
++  echo "q3s-power: USB $speed external_power=$online battery=$(cat "$PS/bq27z561-0/status" 2>/dev/null)" > /dev/kmsg
 +  for p in /sys/class/power_supply/*; do echo "q3s-power: ${p##*/} $(cat $p/capacity 2>/dev/null)% $(cat $p/status 2>/dev/null) $(cat $p/current_now 2>/dev/null) uA $(cat $p/online 2>/dev/null) $(cat $p/usb_type 2>/dev/null)" > /dev/kmsg; done
 +  for z in /sys/class/thermal/thermal_zone*; do case $(cat $z/type) in sys-therm-0|chg-usr|soc-usr) echo "q3s-power: $(cat $z/type) $(cat $z/temp 2>/dev/null)" > /dev/kmsg ;; esac; done
 +  sleep 10; done ) & fi
  for p in /sys/devices/system/cpu/cpufreq/policy*; do echo schedutil > $p/scaling_governor; done   # it starts at full speed, always
  
  # Wi-Fi and Bluetooth are one chip. It starts with Bluetooth's half powered, and then the router does not confirm any of Wi-Fi's
-@@ -20,7 +34,7 @@ i=0; until [ -e /sys/class/net/wlan0 ]; do i=$((i+1)); [ $i -gt 30 ] && { echo "
+@@ -20,7 +60,7 @@ i=0; until [ -e /sys/class/net/wlan0 ]; do i=$((i+1)); [ $i -gt 30 ] && { echo "
  
  i=0; until nmcli -t -f DEVICE,STATE dev 2>/dev/null | grep -q '^wlan0:connected'; do i=$((i+1)); [ $i -gt 30 ] && { echo "Wi-Fi is not connected"; break; }; sleep 1; done
  
@@ -982,10 +1136,10 @@ index 8a6927b..1abe8cf 100644
    L "SteamOS: waiting for tools/q3s_serve.py on the PC"
    min=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^q3s_minutes=//p')
 diff --git a/quest3s/sound.sh b/quest3s/sound.sh
-index bd0df06..fe09bed 100644
+index bd0df06..756745a 100644
 --- a/quest3s/sound.sh
 +++ b/quest3s/sound.sh
-@@ -2,22 +2,34 @@
+@@ -2,22 +2,44 @@
  # /opt/q3s/sound (q3s-sound.service): starts the ADSP with the two Meta programs its audio part waits for, then plays
  # what comes into the pipe /run/q3s-sound (48 kHz, stereo, 16 bit).
  A=/opt/q3s/android
@@ -1012,7 +1166,17 @@ index bd0df06..fe09bed 100644
  in_android /vendor/bin/audioadsprpcd audiopd &
 -i=0; until grep -q '^ *0 ' /proc/asound/cards; do i=$((i+1)); [ $i -gt 20 ] && { echo "no sound card"; exit 1; }; sleep 1; done
 -mix() { ( in_android /system/bin/tinymix "$@" ) > /dev/null; }
-+i=0; until grep -q '^ *0 ' /proc/asound/cards; do i=$((i+1)); [ $i -gt 20 ] && { L "no sound card; waiting for: $(cat /sys/kernel/debug/devices_deferred 2>/dev/null | tr '\n\t' '| ' | cut -c1-600)"; [ -e /opt/q3s/quest3 ] || exit 1; while :; do sleep 60; done; }; sleep 1; done
++i=0
++limit=20
++[ ! -e /opt/q3s/quest3 ] || limit=40
++until grep -q '^ *0 ' /proc/asound/cards; do
++  sleep 1
++  i=$((i+1))
++  if [ "$i" -eq "$limit" ]; then
++    L "no sound card; waiting for: $(cat /sys/kernel/debug/devices_deferred 2>/dev/null | tr '\n\t' '| ' | cut -c1-600)"
++    [ -e /opt/q3s/quest3 ] || exit 1
++  fi
++done
 +L "sound card: $(sed -n '1p' /proc/asound/cards)"
 +T=/system/bin/tinymix; [ -e $A$T ] || T=/vendor/bin/tinymix
 +mix() { if [ -e $A$T ]; then ( in_android $T "$@" ); else amixer -q -c 0 cset "name=$1" "$2"; fi > /dev/null || L "mixer: $1 was not set"; }
@@ -1027,18 +1191,23 @@ index bd0df06..fe09bed 100644
 +done
  while :; do ( in_android /vendor/bin/q3stone - 0.1 ) < $P 2>&1 | grep -E "refused|: -"; done
 diff --git a/quest3s/steamos-root.sh b/quest3s/steamos-root.sh
-index 2e0c8d3..16080d4 100644
+index 2e0c8d3..6b331f0 100644
 --- a/quest3s/steamos-root.sh
 +++ b/quest3s/steamos-root.sh
-@@ -2,6 +2,7 @@
+@@ -2,6 +2,12 @@
  # right before it hands over to systemd ($NR = the new root, log = its log function). That file is also the mark by which
  # the Quest 2 scripts know that they run on a Quest 3S.
  Q=$NR/opt/q3s; W=$NR/etc/systemd/system; mkdir -p $Q/firmware $Q/modules
-+if [ -e /etc/quest3 ]; then : > $Q/quest3; else rm -f $Q/quest3; fi
++if [ -e /etc/quest3 ]; then
++  : > $Q/quest3
++  rm -f "$W/upower.service.d/q3s-onebattery.conf" "$W/upower.service.d/q2-onebattery.conf"
++else
++  rm -f $Q/quest3
++fi
  
  # On a disk that cannot be written the port leaves its fix-ups out, and Valve's own hardware services would start.
  [ "$ROOTMODE" = rw ] || fail "Quest 3S: the disk is not writable"
-@@ -36,6 +37,12 @@ done
+@@ -36,6 +42,12 @@ done
  # The first two give the USB port a new function, and SteamOS's disk hangs on that cable. The desktop starts the others: they
  # load Quest 2 drivers and firmware and set up its Bluetooth chip.
  for f in q3susbpc q3spcvr q3swifi q3saudio q3sbt q3sfw; do printf '#!/bin/sh\necho "not on the Quest 3S"\nexit 1\n' > $NR/usr/bin/$f; chmod 755 $NR/usr/bin/$f; done
@@ -1051,7 +1220,7 @@ index 2e0c8d3..16080d4 100644
  mkdir -p $NR/var/lib/q3s; : > $NR/var/lib/q3s/nometabus   # the port's VR profile never lets the GPU sleep
  # SteamVR: 90 Hz, a sharper picture (the Quest 2 has 72 Hz and 65 %) and the 3S's own controllers. Who chose something else keeps it.
  # The two marks are the port's: without them its first start deletes panelscale.
-@@ -114,8 +121,16 @@ ln -sf ../q3s-hardware.service ../q3s-remote.service $W/multi-user.target.wants/
+@@ -114,8 +126,16 @@ ln -sf ../q3s-hardware.service ../q3s-remote.service $W/multi-user.target.wants/
  
  mkdir -p $W/sysinit.target.wants; ln -sf ../q3s-console.service ../q3s-watch.service $W/sysinit.target.wants/
  # Sound: the DSP plays only for Qualcomm's Android libraries, so a small Android root (--add, /android) holds them.
@@ -1070,7 +1239,7 @@ index 2e0c8d3..16080d4 100644
    cat > $W/q3s-sound.service <<'UNIT'
  [Unit]
  Description=Quest 3S: audio DSP and speakers
-@@ -128,6 +143,7 @@ RestartSec=10
+@@ -128,6 +148,7 @@ RestartSec=10
  StartLimitBurst=3
  UNIT
    ln -sf ../q3s-sound.service $W/multi-user.target.wants/
