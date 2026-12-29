@@ -2,7 +2,7 @@
 
 An experimental port of Valve's Steam Frame SteamOS to the Quest 3 (`eureka`). The kernel and startup system are loaded with `fastboot boot`, and SteamOS's disk stays on the PC and reaches the headset over the USB cable. Nothing is flashed.
 
-> **Status, 2026-12-29: the test system starts on a Quest 3.** Its kernel, 127 drivers, the GPU driver, USB and the panels' 4128x2208 mode at 90 Hz came up on the first try. SteamOS itself has not been started yet.
+> **Status, 2026-12-29: the test system starts on a Quest 3.** Its kernel, 127 drivers, the GPU driver, USB and the panels' 4128x2208 mode at 90 Hz came up on the first try, and both eyes see one level picture. SteamOS itself has not been started yet.
 
 ## What it does to the headset
 
@@ -40,7 +40,7 @@ The LED in the test: blue means the kernel started, green means USB is up, red m
 | Part | State |
 | --- | --- |
 | Kernel 5.10.252 and 272 drivers | Built from Meta's Quest 3 source. Starts; 127 drivers load in the test |
-| Display | Ported to the Quest 3's two 2064x2208 panels. Text is readable. The panels are mounted 21 degrees tilted, in opposite directions; the correction for that is new |
+| Display | Ported to the Quest 3's two 2064x2208 panels. Confirmed in the test: both eyes see one level picture with shift 144 and tilt 21.0 (the panels are mounted at an angle). SteamOS's desktop uses the same correction, not seen yet |
 | Lens correction | An estimate, not Meta's numbers. Adjustable, see below |
 | GPU | Recognized as Adreno 740v3, 285 to 690 MHz. Nothing drawn with it yet |
 | SteamOS desktop and Steam | Taken over from the Quest 3S port. Not started yet |
