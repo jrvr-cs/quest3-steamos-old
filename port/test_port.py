@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zlib
 from pathlib import Path
 
@@ -57,7 +58,9 @@ def test_images():
             drivers = {n.split("/")[-1]: v[0] for n, v in files.items() if n.endswith(".ko")}
             assert len(drivers) > 250 and all(b"vermagic=" + release + b" " in v for v in drivers.values())
             assert not {"ufs_qcom.ko", "pdfu_initiator.ko", "sensorlock.ko"} & set(drivers)
-            assert b" quest3_shift=144 quest3_tilt=21.0" in image.read_bytes()[44:1580]
+            line = image.read_bytes()[44:1580].rstrip(b"\0")
+            assert b" quest3_shift=144 quest3_tilt=21.0" in line
+            assert abs(int(re.search(rb" quest3_time=(\d+)$", line)[1]) - time.time()) < 300
             assert "etc/quest3" in files and ("etc/q3s" in files) == (kind == "steamos")
             assert files["lib/firmware/a740v3_sqe.fw"][0] == b"x"
             for name, (body, mode) in files.items():

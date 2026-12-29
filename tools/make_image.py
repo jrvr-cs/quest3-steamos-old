@@ -2,6 +2,7 @@ import argparse
 import gzip
 import struct
 import sys
+import time
 import zlib
 
 from common import ROOT
@@ -91,7 +92,7 @@ def build(kind):
     if kind == "steamos" and not any(n.startswith("qca6490/") for n in names):
         print("No Wi-Fi firmware: Wi-Fi stays off. Run 2-get-firmware.bat again to add it.")
     ramdisk = b"\0" * 4 + part("alpine.gz") + part("console.gz") + (part("steamos.gz") if kind == "steamos" else b"") + firmware
-    image = header(kernel, ramdisk, "{} quest3_shift={} quest3_tilt={:.1f}".format(COMMAND[kind], *lenses())) + padded(kernel) + padded(ramdisk)
+    image = header(kernel, ramdisk, "{} quest3_shift={} quest3_tilt={:.1f} quest3_time={}".format(COMMAND[kind], *lenses(), int(time.time()))) + padded(kernel) + padded(ramdisk)
     out = ROOT / f"ram-only-{kind}.img"
     out.write_bytes(image)
     print(f"{out.name}: {len(image) / 2**20:.1f} MiB, {len(names)} firmware files")

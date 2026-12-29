@@ -1,7 +1,16 @@
 diff --git a/image/src/init/init b/image/src/init/init
-index c129045..d93a74f 100644
+index c129045..704a4d0 100644
 --- a/image/src/init/init
 +++ b/image/src/init/init
+@@ -1422,7 +1422,7 @@ fi
+ pkill -x qscreen 2>/dev/null; pkill -CONT -x qscreen 2>/dev/null   # (it may wait under the boot logo) stop the kernel-log console; the desktop owns the display now
+ rm -f /tmp/q2glenv.done
+ echo "-m $MODE $BLITARGS $KMSARG -f $SWAP" > /tmp/q2blitargs
+-/usr/bin/q2blit -m "$MODE" $BLITARGS $KMSARG -f "$SWAP" /tmp/q2fb/Xvfb_screen0 >>/tmp/q2-blit.log 2>&1 &
++[ -e /opt/q3s/quest3 ] || /usr/bin/q2blit -m "$MODE" $BLITARGS $KMSARG -f "$SWAP" /tmp/q2fb/Xvfb_screen0 >>/tmp/q2-blit.log 2>&1 &
+ ( n=0; until pgrep -x q2blit >/dev/null || [ $n -ge 20 ]; do sleep 0.1; n=$((n+1)); done; setsid /usr/bin/q2display run >/dev/null 2>&1 < /dev/null & )   # GPU lens warp, CPU warp as fallback
+ # keep the mouse and the display path responsive while Steam is busy: raise them, re-check every 20 s (blit/warp restart)
+ ( while true; do [ "$(cat /tmp/q2vr/state 2>/dev/null)" = running ] || for p in $(pgrep -x Xvfb) $(pgrep -f 'q2input.p[y]') $(pgrep -f 'bin/q2gpuwar[p]') $(pgrep -x q2blit) $(pgrep -x openbox); do
 @@ -2278,7 +2278,7 @@ Q2VIS_EOF
  # file, and q2blit -G copies those rows into the panel framebuffer.  Same lens math as q2blit -v (bilinear instead of
  # nearest).  Writes --ready FILE after a self-test passes; exits non-zero on any failure (q2display then uses the CPU warp).
@@ -133,7 +142,34 @@ index c129045..d93a74f 100644
      srcpx, diff = min(((v, max(abs(((cvt(v) >> s) & 255) - ((centre >> s) & 255)) for s in (0, 8, 16))) for v in srcs), key=lambda x: x[1])
      log('self-test %d: first full frame %.0f ms, border %s, centre %08x vs source %08x' %
          (attempt + 1, tfull * 1000, 'ok' if not bad else 'WRONG %s' % bad, centre, cvt(srcpx)))
-@@ -5877,7 +5920,9 @@ def serve(fd, info):
+@@ -3089,6 +3132,26 @@ echo $$ > /run/q2display.pid
+ grep -q q2_gpuwarp=0 /proc/cmdline && M=cpu
+ BA=$(cat /tmp/q2blitargs 2>/dev/null)
+ XWD=/tmp/q2fb/Xvfb_screen0
++if [ -e /opt/q3s/quest3 ]; then
++  pkill -x q2blit 2>/dev/null
++  n=0; while [ ! -f /tmp/q2glenv.done ] && [ $n -lt 450 ]; do sleep 0.2; n=$((n+1)); done
++  arg() { echo " $BA " | grep -o -- " $1 [^ ]*" | head -n 1 | cut -d' ' -f3; }
++  WA="-w $(arg -w) -h $(arg -h) -b $(arg -b) -s $(arg -s) -f $(arg -f)"
++  G=/opt/q2gpu; GE="LD_LIBRARY_PATH=$G/lib LIBGL_DRIVERS_PATH=$G/lib/dri GBM_BACKENDS_PATH=$G/lib/gbm __EGL_VENDOR_LIBRARY_FILENAMES=$G/share/glvnd/egl_vendor.d/50_mesa.json VK_ICD_FILENAMES=$G/share/vulkan/icd.d/freedreno_icd.aarch64.json"
++  fails=0
++  while [ $fails -lt 9 ]; do
++    case $((fails % 3)) in 0) V="MESA_LOADER_DRIVER_OVERRIDE=zink" ;; 1) V="MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink" ;; 2) V="GALLIUM_DRIVER=zink LIBGL_KOPPER_DISABLE=true" ;; esac
++    rm -f /tmp/q2warp.ready; : > /tmp/q2-gpuwarp.log
++    env -u LIBGL_ALWAYS_SOFTWARE $GE $V TU_KGSL_PRIO=1,1,1,9 DISPLAY=:0 python3 /usr/bin/q2gpuwarp --xwd $XWD --shm /dev/shm/q2warp --ready /tmp/q2warp.ready $WA >>/tmp/q2-gpuwarp.log 2>&1 &
++    WP=$!; t0=$(cut -d. -f1 /proc/uptime)
++    n=0; while [ ! -f /tmp/q2warp.ready ] && kill -0 $WP 2>/dev/null && [ $n -lt 300 ]; do sleep 0.2; n=$((n+1)); done
++    if [ -f /tmp/q2warp.ready ]; then L "Quest 3 picture on the GPU [$V]: $(head -n 1 /tmp/q2warp.ready | cut -c1-80)"; while kill -0 $WP 2>/dev/null; do sleep 2; done; else kill $WP 2>/dev/null; fi
++    L "Quest 3 picture stopped [$V]: $(tail -n 8 /tmp/q2-gpuwarp.log | tr '\n' '|' | cut -c1-700)"
++    [ $(( $(cut -d. -f1 /proc/uptime) - t0 )) -lt 120 ] && fails=$((fails+1)) || fails=0
++    sleep 3
++  done
++  L "no picture in the headset: the GPU warp keeps failing"; exit 1
++fi
+ cpu_blit() {
+   pkill -x q2blit 2>/dev/null; sleep 0.3
+   /usr/bin/q2blit $BA $XWD >>/tmp/q2-blit.log 2>&1 &
+@@ -5877,7 +5940,9 @@ def serve(fd, info):
      def fail(why):
          P('kmsd: NOT taking over: %s' % why); save()
          open('/run/q2kms.failed', 'w').write(why + '\n'); sys.exit(2)
@@ -144,7 +180,7 @@ index c129045..d93a74f 100644
      crtc = info['crtcs'][0] if info['crtcs'] else 0
      if not con: fail('no connected display (crtc %d)' % crtc)
      q3s = os.path.exists('/etc/q3s')   # another display engine: its registers are not read, the mode is set by us
-@@ -5885,13 +5930,13 @@ def serve(fd, info):
+@@ -5885,13 +5950,13 @@ def serve(fd, info):
      if modeset:
          # kexec: nothing handed the lit panel over (no cont-splash), so the CRTC is off - switch it on ourselves
          # with the panel's own 90 Hz mode (DSI-1 lists 120/90/72/60; never anything else)
@@ -161,7 +197,7 @@ index c129045..d93a74f 100644
      try:
          en, ht, vt = (1, 432, 4916) if modeset else intf_timing()
      except Exception as e:
-@@ -5938,10 +5983,9 @@ def serve(fd, info):
+@@ -5938,10 +6003,9 @@ def serve(fd, info):
          while not os.path.exists('/run/q2kms.go'):
              if os.path.exists('/run/q2kms.giveup'): fail('the desktop stopped waiting')
              time.sleep(0.05)
@@ -173,7 +209,7 @@ index c129045..d93a74f 100644
      off = struct.unpack_from('<Q', ioctl(fd, IOWR(0xB3, 16), struct.pack('<IIQ', handle, 0, 0)), 8)[0]
      mm = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=off)
      try:   # start with the desktop frame the GPU warp left, else black
-@@ -6011,22 +6055,25 @@ def serve(fd, info):
+@@ -6011,22 +6075,25 @@ def serve(fd, info):
      if q3s:
          ids = sorted(p['id'] for p in info['planes'] if p['poss'] & (1 << info['crtcs'].index(crtc)) and 'SRC_X' in p['props'])
          pairs = [(a, b) for a in ids for b in ids if a < b][:40]
@@ -208,7 +244,7 @@ index c129045..d93a74f 100644
      try:
          if q3s: raise OSError('not read on a Quest 3S')
          en, ht, vt = intf_timing()
-@@ -6057,7 +6104,7 @@ def serve(fd, info):
+@@ -6057,7 +6124,7 @@ def serve(fd, info):
      open('/run/q2kms.ready', 'w').write('-K %s\n' % sp)
      P('kmsd: ready - q2blit -K %s draws into the scanout buffer (%s)' % (sp, 'split' if split else 'one plane')); save()
      try:
@@ -217,7 +253,7 @@ index c129045..d93a74f 100644
      except Exception:
          pass
      # desk-160: zero-copy VR.  The VR display layer (inside vrcompositor) gets VRN extra scanout buffers as dma-bufs,
-@@ -6074,12 +6121,12 @@ def serve(fd, info):
+@@ -6074,12 +6141,12 @@ def serve(fd, info):
      # free for the GPU).  The compositor then draws its final (lens-distorted) image with fewer pixels - that pass was
      # 7 million pixels per frame.  Which planes can scale is tested here (TEST_ONLY commits: nothing is changed).
      def pair_req(pair, fbid, sw, sh):
@@ -234,7 +270,7 @@ index c129045..d93a74f 100644
              if 'zpos' in pp: d[pid].append((pp['zpos'][0], 0))
          return d
      def off_req(pair, keep=()):
-@@ -6091,19 +6138,20 @@ def serve(fd, info):
+@@ -6091,19 +6158,20 @@ def serve(fd, info):
      scale_pair = None
      if split:
          try:
@@ -260,7 +296,7 @@ index c129045..d93a74f 100644
              drop_fbs([[th, tfb, -1]])   # was only tested with, never shown (16 MB)
          except OSError as e:
              P('kmsd: scaling test: %s' % e)
-@@ -6172,8 +6220,7 @@ def serve(fd, info):
+@@ -6172,8 +6240,7 @@ def serve(fd, info):
              req = pair_req(vr['pair'], vr['fbs'][k], vr['w'], vr['h'])
              req.update(off_req(split, keep=vr['pair']))
          else:
@@ -270,7 +306,7 @@ index c129045..d93a74f 100644
          atomic(fd, req, flags)
          vr['first'] = False
      def vr_end(why):
-@@ -6237,7 +6284,7 @@ def serve(fd, info):
+@@ -6237,7 +6304,7 @@ def serve(fd, info):
          if kind == 'desktop' and vcl and vr and vr.get('kind') == 'vr':
              c.sendall(b'BUSY\n'); c.close(); return
          if load and kind == 'vr': load_until = min(load_until, time.monotonic() + 20)   # its first picture ends the loading picture
@@ -279,7 +315,7 @@ index c129045..d93a74f 100644
              c.sendall(b'NOVR\n'); c.close(); P('kmsd: VR display %dx%d refused' % (w, h)); return
          pair = split if (w, h) == (W, H) else scale_pair
          if not pair:
-@@ -6256,7 +6303,7 @@ def serve(fd, info):
+@@ -6256,7 +6323,7 @@ def serve(fd, info):
          socket.send_fds(c, [('VRBUF %d %d %d %d %d\n' % (VRN, w, h, pitch_, size_)).encode()], [m[2] for m in made])
          vcl = c; vr = dict(pair=pair, w=w, h=h, fbs=fbs_, first=True, kind=kind)
          if kind == 'vr': desk_blit(True)
@@ -587,8 +623,22 @@ index f81fce2..da0d6d9 100644
  	if (kmsg_mode) {
  		infd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
  		if (infd < 0) { perror("/dev/kmsg"); return 1; }
+diff --git a/quest3s/hardware.sh b/quest3s/hardware.sh
+index 12ff573..a474c7b 100644
+--- a/quest3s/hardware.sh
++++ b/quest3s/hardware.sh
+@@ -1,5 +1,9 @@
+ #!/bin/sh
+ # /opt/q3s/hardware (q3s-hardware.service): battery, Wi-Fi and Bluetooth.
++if [ -e /opt/q3s/quest3 ]; then ( while :; do
++  for p in /sys/class/power_supply/*; do echo "q3s-power: ${p##*/} $(cat $p/capacity 2>/dev/null)% $(cat $p/status 2>/dev/null) $(cat $p/current_now 2>/dev/null) uA" > /dev/kmsg; done
++  for z in /sys/class/thermal/thermal_zone*; do case $(cat $z/type) in surf-virt-usr|batt-virt-usr|soc-usr) echo "q3s-power: $(cat $z/type) $(cat $z/temp 2>/dev/null)" > /dev/kmsg ;; esac; done
++  sleep 60; done ) & fi
+ for p in /sys/devices/system/cpu/cpufreq/policy*; do echo schedutil > $p/scaling_governor; done   # it starts at full speed, always
+ 
+ # Wi-Fi and Bluetooth are one chip. It starts with Bluetooth's half powered, and then the router does not confirm any of Wi-Fi's
 diff --git a/quest3s/init-ramtest b/quest3s/init-ramtest
-index 8a6927b..f49f914 100644
+index 8a6927b..64c242b 100644
 --- a/quest3s/init-ramtest
 +++ b/quest3s/init-ramtest
 @@ -15,12 +15,19 @@ exec </dev/null >/dev/kmsg 2>&1
@@ -612,7 +662,16 @@ index 8a6927b..f49f914 100644
  # insmod ignores driver options on the kernel command line, and the bootloader names the panel there: without it msm_drm
  # sets up its default panel, not the one in this headset. The only other ones, qcom_dload_mode's, turn on crash dumps.
  panel=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^msm_drm\.//p')
-@@ -46,10 +53,11 @@ G=/sys/kernel/config/usb_gadget/g1
+@@ -33,6 +40,8 @@ while [ -n "$left" ] && [ "$n" != "$(echo $left | wc -w)" ]; do
+   left=$again
+ done
+ cd /; L "$(wc -l < /proc/modules) drivers loaded, not loaded:${left:- none}"
++now=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_time=//p' | tail -n 1)
++[ -z "$now" ] || { date -u -s @$((now + $(cut -d. -f1 /proc/uptime))) > /dev/null; L "clock from the PC: $(date -u)"; }
+ led blue; sleep 2; mdev -s
+ 
+ M=/sys/bus/platform/devices/a600000.ssusb/mode
+@@ -46,10 +55,11 @@ G=/sys/kernel/config/usb_gadget/g1
  mkdir -p $G/strings/0x409 $G/configs/c.1/strings/0x409 $G/functions/acm.usb0
  echo 0x1d6b > $G/idVendor; echo 0x0104 > $G/idProduct; echo 0x0200 > $G/bcdUSB; echo 0x02 > $G/bDeviceClass
  echo q3s-ramtest > $G/strings/0x409/serialnumber; echo "Quest 3S serial console" > $G/strings/0x409/product
@@ -625,7 +684,7 @@ index 8a6927b..f49f914 100644
    N=$G/functions/ncm.usb0; mkdir $N; echo 02:51:33:53:00:01 > $N/dev_addr; echo 02:51:33:53:00:02 > $N/host_addr
    echo 50 > $N/qmult   # 100 requests: with none left the kernel drops the timer that sends the last packets (patches/q3s-ncm-lost-timer.patch)
    ln -s $N $G/configs/c.1/
-@@ -66,6 +74,15 @@ if [ -e /lib/firmware/a740v3_sqe.fw ]; then
+@@ -66,6 +76,15 @@ if [ -e /lib/firmware/a740v3_sqe.fw ]; then
  fi
  
  # What stock Quest OS hides from a non-root shell: /tmp/report.tgz (over serial: base64 /tmp/report.tgz)
@@ -641,7 +700,7 @@ index 8a6927b..f49f914 100644
  mkdir /tmp/report; cd /tmp/report
  cp /sys/firmware/fdt fdt.dtb
  for f in cmdline bootconfig modules interrupts iomem partitions; do cat /proc/$f > $f; done
-@@ -102,11 +119,11 @@ old_names() {
+@@ -102,11 +121,11 @@ old_names() {
  
  steamos() {
    # Wi-Fi, sound, cameras, video, SyncBoss, when the image has their firmware (--add). q3s-sound.service starts the ADSP.
@@ -656,7 +715,7 @@ index 8a6927b..f49f914 100644
    L "SteamOS: waiting for tools/q3s_serve.py on the PC"
    min=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^q3s_minutes=//p')
 diff --git a/quest3s/steamos-root.sh b/quest3s/steamos-root.sh
-index 2e0c8d3..4517d2c 100644
+index 2e0c8d3..c4e500e 100644
 --- a/quest3s/steamos-root.sh
 +++ b/quest3s/steamos-root.sh
 @@ -2,6 +2,7 @@
@@ -667,12 +726,14 @@ index 2e0c8d3..4517d2c 100644
  
  # On a disk that cannot be written the port leaves its fix-ups out, and Valve's own hardware services would start.
  [ "$ROOTMODE" = rw ] || fail "Quest 3S: the disk is not writable"
-@@ -36,6 +37,10 @@ done
+@@ -36,6 +37,12 @@ done
  # The first two give the USB port a new function, and SteamOS's disk hangs on that cable. The desktop starts the others: they
  # load Quest 2 drivers and firmware and set up its Bluetooth chip.
  for f in q3susbpc q3spcvr q3swifi q3saudio q3sbt q3sfw; do printf '#!/bin/sh\necho "not on the Quest 3S"\nexit 1\n' > $NR/usr/bin/$f; chmod 755 $NR/usr/bin/$f; done
 +if [ -e $Q/quest3 ]; then
 +  rm -f $W/*.wants/q3s-vr.service
++  mkdir -p $NR/var/lib/q3s; : > $NR/var/lib/q3s/composer82.done; echo gpu > $NR/var/lib/q3s/warpmode
++  for f in cefflags.ok9 cefflags.ok9.base; do [ ! -f $NR/var/lib/q3s/$f ] || sed -i 's/ *-composer-mode=[0-9]*//g' $NR/var/lib/q3s/$f; done
 +  for f in q3svr q3svrd; do printf '#!/bin/sh\necho "SteamVR is not ported to the Quest 3 panels yet"\nexit 1\n' > $NR/usr/bin/$f; chmod 755 $NR/usr/bin/$f; done
 +fi
  mkdir -p $NR/var/lib/q3s; : > $NR/var/lib/q3s/nometabus   # the port's VR profile never lets the GPU sleep

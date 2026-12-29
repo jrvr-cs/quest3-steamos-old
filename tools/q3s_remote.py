@@ -95,7 +95,7 @@ class Remote:
     def count(self):
         new, self.shown = len(self.drawn) - self.shown, len(self.drawn)
         if self.link:
-            self.window.title(f'Quest 3S - {new} pictures/s')
+            self.window.title(f'Quest 3 - {new} pictures/s')
         self.window.after(1000, self.count)
 
 
