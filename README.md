@@ -2,7 +2,7 @@
 
 An experimental port of Valve's Steam Frame SteamOS to the Quest 3 (`eureka`). The kernel and startup system are loaded with `fastboot boot`, and SteamOS's disk stays on the PC and reaches the headset over the USB cable. Nothing is flashed.
 
-> **Status, 2026-12-29: SteamOS and Steam start on a Quest 3.** Steam's sign-in screen runs at about 60 pictures a second in the PC window, drawn by the headset's GPU. Nothing readable has appeared in the lenses yet. The first try showed stripes (CPU drawing in the 3S layout), the second a black screen (the display driver refused every frame that did not name the connector). Both causes are changed; the last change is tested against a copy of the driver's rule, not on a headset.
+> **Status, 2026-12-29: the SteamOS desktop works in the headset.** Steam shows in both the lenses and the PC window, drawn by the headset's GPU at about 60 pictures a second, and Wi-Fi connects. It is a flat desktop: SteamVR, head and controller tracking and sound are not ported yet. The battery does not charge over USB while SteamOS runs.
 
 ## What it does to the headset
 
@@ -42,9 +42,9 @@ The LED in the test: blue means the kernel started, green means USB is up, red m
 | Kernel 5.10.252 and 272 drivers | Built from Meta's Quest 3 source. Starts; 127 drivers load in the test |
 | Display | Ported to the Quest 3's two 2064x2208 panels. Confirmed in the test: both eyes see one level picture with shift 144 and tilt 21.0 (the panels are mounted at an angle). SteamOS's desktop uses the same correction, not seen yet |
 | Lens correction | An estimate, not Meta's numbers. Adjustable, see below |
-| GPU | Works for Steam: Vulkan on Turnip (Adreno 740v3). The lens correction now uses it too, not tested yet |
+| GPU | Works for Steam: Vulkan on Turnip (Adreno 740v3). The lens correction uses it too, about 6.5 ms a frame |
 | SteamOS desktop and Steam | Start. Steam's sign-in screen appears; nobody has signed in yet |
-| Wi-Fi, Bluetooth | Wi-Fi starts and finds networks; not joined one yet. Bluetooth not tested |
+| Wi-Fi, Bluetooth | Wi-Fi connects and reaches the internet. Bluetooth starts; nothing paired with it yet |
 | Sound, cameras | Left out for now |
 | SteamVR, head and controller tracking | Not ported. SteamVR is switched off |
 
