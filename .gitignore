@@ -1,5 +1,6 @@
 logs/
 firmware/
+extras/
 steamos/
 parts/
 *.img

@@ -1,0 +1,121 @@
+#!/usr/bin/python3
+import math
+import mmap
+import os
+import struct
+import sys
+import time
+
+POSE = os.environ.get("Q3_POSE", "/dev/shm/q2pose")
+MOUNT = os.environ.get("Q3_MOUNT", "/var/lib/q3s/imu-mount")
+TRIGGER = os.environ.get("Q3_TRIGGER", "/dev/shm/q2ht-")
+DOWN = 25
+
+
+def dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def unit(v):
+    n = math.sqrt(dot(v, v))
+    return [x / n for x in v]
+
+
+def angle(a, b):
+    return math.degrees(math.acos(max(-1.0, min(1.0, dot(unit(a), unit(b))))))
+
+
+def mounting(level, down):
+    up = unit(level)
+    share = dot(unit(down), up)
+    forward = unit([share * u - d for u, d in zip(up, unit(down))])
+    return up, forward
+
+
+def snapped(up, forward):
+    axes = [[s * (i == n) for i in range(3)] for n in range(3) for s in (1.0, -1.0)]
+    near = [min(axes, key=lambda a: angle(a, v)) for v in (up, forward)]
+    close = angle(near[0], up) < 10 and angle(near[1], forward) < 15 and abs(dot(*near)) < 0.5
+    return (near[0], near[1]) if close else (up, forward)
+
+
+def log(text):
+    try:
+        with open("/dev/kmsg", "w") as f:
+            f.write(f"q3s-headcal: {text}\n")
+    except OSError:
+        pass
+
+
+class Sensor:
+    def __init__(self):
+        with open(POSE, "rb") as f:
+            self.map = mmap.mmap(f.fileno(), 4096, access=mmap.ACCESS_READ)
+
+    def read(self):
+        count, *rest = struct.unpack_from("<7d", self.map, 128)
+        return count, rest[:3], rest[3:]
+
+
+def hold(sensor, wanted, seconds, limit=90):
+    end, since, first, last, seen = time.time() + limit, None, None, None, time.time()
+    while time.time() < end:
+        time.sleep(0.02)
+        count, up, turning = sensor.read()
+        if count != last:
+            last, seen = count, time.time()
+        elif time.time() - seen > 2:
+            sys.exit(finish("The motion sensor sends nothing.", False))
+        still = math.sqrt(dot(turning, turning)) < 6 and 0.9 < math.sqrt(dot(up, up)) < 1.1
+        if still and wanted(up) and (first is None or angle(up, first) < 3):
+            if since is None:
+                since, first = time.time(), up
+            if time.time() - since >= seconds:
+                return up
+        else:
+            since = first = None
+    sys.exit(finish("That took too long. Press Ctrl+Alt+K to try again.", False))
+
+
+def show(*lines):
+    print("\033[2J\033[H\n  HEAD TRACKING\n\n" + "\n".join("  " + line for line in lines), flush=True)
+
+
+def finish(text, good):
+    show(text)
+    if not good:
+        try:
+            os.unlink(TRIGGER + "hold")
+        except OSError:
+            pass
+        log(text)
+    time.sleep(4)
+    return 0 if good else 1
+
+
+def main():
+    try:
+        sensor = Sensor()
+    except (OSError, ValueError):
+        return finish("The motion sensor is not running.", False)
+    open(TRIGGER + "hold", "w").close()
+    show("Put the headset on.", "Look STRAIGHT AHEAD.", "", "Hold your head still ...")
+    time.sleep(3)
+    level = hold(sensor, lambda up: True, 2.0)
+    show("Good.", "", "Now look DOWN at your lap", "and hold still ...")
+    down = hold(sensor, lambda up: DOWN < angle(up, level) < 85, 1.0)
+    show("Good.", "", "Look STRAIGHT AHEAD again", "and hold still ...")
+    again = hold(sensor, lambda up: angle(up, level) < 12, 1.0)
+    measured = mounting([a + b for a, b in zip(unit(level), unit(again))], down)
+    result = snapped(*measured)
+    log("measured up %+.3f %+.3f %+.3f forward %+.3f %+.3f %+.3f" % (*measured[0], *measured[1]))
+    log("used up %+.3f %+.3f %+.3f forward %+.3f %+.3f %+.3f" % (*result[0], *result[1]))
+    with open(MOUNT + ".new", "w") as f:
+        f.write(" ".join("%.5f" % v for v in (*result[0], *result[1])) + "\n")
+    os.replace(MOUNT + ".new", MOUNT)
+    open(TRIGGER + "remount", "w").close()
+    return finish("Done. Turn your head.\n\n  Ctrl+Alt+C puts the desktop\n  in front of you.", True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

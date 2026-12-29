@@ -1,6 +1,8 @@
 import ctypes
 import gzip
 import io
+import math
+import mmap
 import os
 import re
 import socket
@@ -20,7 +22,9 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT / "tools"))
 import boot
 import common
+import extras
 import make_image
+import q3s_serve
 
 
 def entries(blob):
@@ -84,7 +88,7 @@ def test_images():
             if kind == "steamos":
                 late = files["lib/modules/modules.load.late"][0].decode().split()
                 assert late.index("sgm62110-regulator.ko") < late.index("cnss2.ko") < late.index("wlan.ko")
-                assert not [x for x in late if x not in drivers] and not [x for x in late if x.startswith(("camera", "syncboss", "meta_swd"))]
+                assert not [x for x in late if x not in drivers] and not [x for x in late if x.startswith("camera")]
             image.unlink()
 
 
@@ -316,6 +320,156 @@ def test_display_service():
         assert panel.refused == 0 and panel.modesets == 1
         assert all(len(shown) == 1 for shown in panel.shown)
         assert "desktop display connected: 4128x2208 on planes 71+97+100+103" in log
+
+
+def installed(name):
+    text = steamos_files()["init.q3s"][0].decode("utf-8", "replace")
+    found = re.search(r"/usr/bin/" + name + r" <<'(\w+)'\n", text)
+    return text[found.end():text.index("\n" + found[1] + "\n", found.end()) + 1]
+
+
+def program_file(name):
+    space = {"__name__": name}
+    exec(compile((PROJECT / "port" / name).read_text(), name, "exec"), space)
+    return space
+
+
+def elf(*libraries, extra=b""):
+    strings = b"\0" + b"".join(n.encode() + b"\0" for n in libraries)
+    offsets = [1 + sum(len(n) + 1 for n in libraries[:i]) for i in range(len(libraries))]
+    dynamic = b"".join(struct.pack("<QQ", 1, o) for o in offsets) + struct.pack("<QQ", 5, 0x1000 + 176) + bytes(16)
+    head = b"\x7fELF\x02" + bytes(27) + struct.pack("<Q", 64) + bytes(14) + struct.pack("<HH", 56, 2)
+    head = head.ljust(64, b"\0")
+    size = 176 + len(strings) + len(dynamic)
+    head += struct.pack("<IIQQQQQQ", 1, 5, 0, 0x1000, 0, size, size, 4096)
+    head += struct.pack("<IIQQQQQQ", 2, 4, 176 + len(strings), 0, 0, len(dynamic), 0, 8)
+    return head + strings + dynamic + b"\0" + extra
+
+
+class FakeHeadset:
+    def __init__(self, files):
+        self.all = files
+
+    def files(self, places, depth=9):
+        return [p for p in self.all for place in places.split() if p.startswith(place + "/") and p[len(place) + 1:].count("/") < depth]
+
+    def shell(self, command):
+        return "\n".join(p for p in command.split() if p in self.all)
+
+    def read(self, path):
+        return self.all[path]
+
+
+def test_extras_collection():
+    files = {
+        "/vendor/bin/pd-mapper": elf("libc.so"), "/vendor/bin/audioadsprpcd": elf("libadsprpc.so"), "/system/bin/tinymix": elf("libtinyalsa.so"),
+        "/system/bin/linker64": b"linker", "/vendor/lib64/libagm.so": elf("libar-gsl.so", "libutils.so", extra=b"libats.so\0"),
+        "/vendor/lib64/libar-gsl.so": elf("libc.so"), "/vendor/lib64/libats.so": elf(), "/vendor/lib64/libadsprpc.so": elf("libmissing.so"),
+        "/vendor/lib64/libunrelated.so": elf(), "/system/lib64/libtinyalsa.so": elf("libc.so"), "/system/lib64/libutils.so": b"system",
+        "/apex/com.android.vndk.v34/lib64/libutils.so": b"vndk", "/apex/com.android.runtime/lib64/bionic/libc.so": elf("libdl_android.so"),
+        "/vendor/etc/acdbdata/card/a.acdb": b"a", "/vendor/etc/usecaseKvManager.xml": b"k", "/vendor/etc/other.xml": b"o",
+        "/vendor/lib/rfsa/adsp/xra_render_capi.so": b"x", "/vendor/lib/rfsa/adsp/xra_resources/one.bin": b"r",
+        "/vendor/firmware/adsp.mdt": b"m", "/vendor/firmware/adsp.b00": b"0", "/vendor/firmware/adspr.jsn": b"j", "/vendor/firmware/battmgr.jsn": b"b",
+        "/vendor/firmware/ovrfwupdate64.mbn": b"never", "/vendor/firmware/syncboss.bin": b"never", "/vendor/firmware/cdsp.b00": b"no"}
+    said = []
+    got = extras.collect(FakeHeadset(files), said.append)
+    assert got["android/system/lib64/libutils.so"] == b"vndk"
+    assert {"android/vendor/lib64/libagm.so", "android/vendor/lib64/libats.so", "android/system/lib64/libc.so", "android/system/bin/tinymix",
+            "android/system/bin/linker64", "android/vendor/etc/acdbdata/card/a.acdb", "android/vendor/etc/usecaseKvManager.xml",
+            "android/vendor/lib/rfsa/adsp/xra_resources/one.bin", "firmware/adsp.mdt", "firmware/battmgr.jsn"} <= set(got)
+    assert not [n for n in got if "unrelated" in n or "mbn" in n or "syncboss" in n or "cdsp" in n or "other.xml" in n], sorted(got)
+    assert any("libmissing.so" in line for line in said)
+    return extras.archive(got)
+
+
+def test_extras_link():
+    data = test_extras_collection()
+    real = q3s_serve.find
+    with tempfile.TemporaryDirectory() as room:
+        home = Path(room, "q3s")
+        home.mkdir()
+        (home / "q3stone").write_bytes(b"player")
+        packed = Path(room, "extras.tar")
+        receiver = program_file("q3extras")
+        receiver["HOME"], receiver["READY"] = str(home), f"{room}/run/ready"
+        small = extras.archive({"android/new": b"n", "android/vendor/bin/x": b"", "firmware/adsp.mdt": b"2"})
+        try:
+            for content, answer in ((data, "arrived"), (data, "already"), (small, "arrived"), (extras.archive({"elsewhere/x": b"1"}), None)):
+                packed.write_bytes(content)
+                near, far = socket.socketpair()
+                q3s_serve.find = lambda port: near
+                sender = threading.Thread(target=q3s_serve.send_extras, args=(str(packed),))
+                sender.start()
+                with far:
+                    if answer:
+                        assert answer in receiver["serve"](far)
+                        receiver["ready"]()
+                    else:
+                        try:
+                            receiver["serve"](far)
+                        except ValueError:
+                            pass
+                        else:
+                            raise AssertionError("an unexpected file was accepted")
+                sender.join(10)
+                assert not sender.is_alive()
+        finally:
+            q3s_serve.find = real
+        assert (home / "android/new").read_bytes() == b"n" and not (home / "android/vendor/lib64").exists()
+        assert (home / "firmware/adsp.mdt").read_bytes() == b"2" and not (home / "extras.tar").exists()
+        assert (home / "android/vendor/bin/q3stone").stat().st_mode & 0o111 and Path(room, "run/ready").exists()
+
+
+def turned(axis, degrees, v):
+    x, y, z = axis
+    c, s = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+    k = x * v[0] + y * v[1] + z * v[2]
+    cross = (y * v[2] - z * v[1], z * v[0] - x * v[2], x * v[1] - y * v[0])
+    return [v[i] * c + cross[i] * s + axis[i] * k * (1 - c) for i in range(3)]
+
+
+def test_head_calibration():
+    cal = program_file("q3headcal")
+    right, up, forward = (1, 0, 0), (0, 1, 0), (0, 0, -1)
+    tilted = lambda v: turned((0.6, 0.0, 0.8), 40, v)
+    for place in (lambda v: list(v), tilted, lambda v: [v[2], -v[0], -v[1]]):
+        for nod in (30, 50, 70):
+            seen_down = place(turned(right, nod, up))
+            got_up, got_forward = cal["mounting"](place(up), seen_down)
+            assert cal["angle"](got_up, place(up)) < 0.1 and cal["angle"](got_forward, place(forward)) < 0.1, (nod, got_up, got_forward)
+    assert cal["snapped"](cal["unit"]([0.99, 0.08, 0.0]), cal["unit"]([0.05, 0.1, 1.0])) == ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+    slanted = tilted(up), tilted(forward)
+    assert cal["snapped"](*slanted) == slanted
+
+
+def test_head_tracking():
+    tracker, warp = installed("q3sheadtrack"), installed("q3sgpuwarp")
+    head = {"time": time, "mmap": mmap, "struct": struct, "math": math, "log": lambda text: None}
+    exec(warp[warp.index("class Head:"):warp.index("LENSES = [63.0]")], head)
+    with tempfile.TemporaryDirectory() as room:
+        for old, new in (("/dev/shm/", room + "/"), ("/run/", room + "/"), ("/var/lib/q3s/", room + "/"), ("/opt/q3s/", room + "/"), ("/dev/kmsg", room + "/kmsg")):
+            tracker = tracker.replace(old, new)
+        Path(room, "quest3").write_text("")
+        Path(room, "tracker").write_text(tracker)
+        pose = head["Head"](room + "/q2pose")
+        looks = {}
+        for mounted in (False, True):
+            if mounted:
+                Path(room, "imu-mount").write_text("1 0 0 0 0 1\n")
+            process = subprocess.Popen([sys.executable, room + "/tracker"], env={**os.environ, "Q2HT_FAKE": "1"}, stdout=subprocess.DEVNULL)
+            pose.map, pose.tried, ways = None, 0, []
+            while process.poll() is None:
+                time.sleep(0.02)
+                matrix = pose.read()
+                if matrix:
+                    ways.append([-matrix[6], -matrix[7], -matrix[8]])
+            assert process.returncode == 0, Path(room, "kmsg").read_text()
+            looks[mounted] = ways
+        assert not looks[False] and len(looks[True]) > 100
+        first, last = looks[True][5], looks[True][-1]
+        assert first[2] < -0.99 and abs(first[1]) < 0.05, first
+        assert last[0] < -0.98 and abs(last[1]) < 0.05, last
+        assert pose.read(time.time() + 5) is None
 
 
 if __name__ == "__main__":

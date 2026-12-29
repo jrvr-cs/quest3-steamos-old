@@ -10,6 +10,7 @@ The headset's whole log goes to quest3s/logs/<date>-steamos/kernel.log while it 
 Looks for the headset on every network link of this PC until it answers, then serves until the headset restarts.
 Needs no administrator rights: Windows gives every link an IPv6 address by itself, and the PC is the one that connects.
 """
+import hashlib
 import mmap
 import os
 import socket
@@ -132,6 +133,23 @@ def save_log(link, path):
             pass
 
 
+def send_extras(path):
+    """Meta's own files for the audio DSP, copied from this headset (Quest 3): sent when the headset has other ones or none."""
+    try:
+        with open(path, 'rb') as f:
+            data = f.read()
+        with find(PORT + 4) as link:
+            link.sendall(hashlib.sha256(data).digest() + struct.pack('>Q', len(data)))
+            if receive(link, 1) == b'S':
+                print(f'sending the files for charging and sound: {len(data) >> 20} MiB', flush=True)
+                link.sendall(data)
+                print('charging and sound:', 'files arrived' if receive(link, 1) == b'K' else 'the headset did not take the files', flush=True)
+            else:
+                print('charging and sound: the headset has the files', flush=True)
+    except OSError as e:
+        print('charging and sound:', e, flush=True)
+
+
 def find(port=PORT):
     while True:
         for index, _ in socket.if_nameindex():
@@ -160,6 +178,8 @@ def main():
     os.makedirs(logs, exist_ok=True)
     threading.Thread(target=lambda: save_log(find(PORT + 1), os.path.join(logs, 'kernel.log')), daemon=True).start()
     print('log:', logs, flush=True)
+    if os.path.isfile(os.environ.get('Q3_EXTRAS', '')):
+        threading.Thread(target=send_extras, args=(os.environ['Q3_EXTRAS'],), daemon=True).start()
     try:
         while answer(disk, link):
             pass

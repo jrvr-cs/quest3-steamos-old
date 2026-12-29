@@ -1,5 +1,5 @@
 diff --git a/image/src/init/init b/image/src/init/init
-index c129045..6b6905b 100644
+index c129045..6c1077e 100644
 --- a/image/src/init/init
 +++ b/image/src/init/init
 @@ -1422,7 +1422,7 @@ fi
@@ -11,7 +11,15 @@ index c129045..6b6905b 100644
  ( n=0; until pgrep -x q2blit >/dev/null || [ $n -ge 20 ]; do sleep 0.1; n=$((n+1)); done; setsid /usr/bin/q2display run >/dev/null 2>&1 < /dev/null & )   # GPU lens warp, CPU warp as fallback
  # keep the mouse and the display path responsive while Steam is busy: raise them, re-check every 20 s (blit/warp restart)
  ( while true; do [ "$(cat /tmp/q2vr/state 2>/dev/null)" = running ] || for p in $(pgrep -x Xvfb) $(pgrep -f 'q2input.p[y]') $(pgrep -f 'bin/q2gpuwar[p]') $(pgrep -x q2blit) $(pgrep -x openbox); do
-@@ -2278,7 +2278,7 @@ Q2VIS_EOF
+@@ -1447,6 +1447,7 @@ keys = """
+     <keybind key="C-A-g"><action name="Execute"><command>sh -c 'q2steam toggle >/dev/null 2>&amp;1'</command></action></keybind>
+     <keybind key="C-A-w"><action name="Execute"><command>sh -c 'q2display toggle >/dev/null 2>&amp;1'</command></action></keybind>
+     <keybind key="C-A-c"><action name="Execute"><command>q2headtrack recenter</command></action></keybind>
++    <keybind key="C-A-k"><action name="Execute"><command>xterm -fa Monospace -fs 26 -geometry 46x14+260+560 -bg black -fg white -e q3headcal</command></action></keybind>
+     <keybind key="C-A-r"><action name="Execute"><command>q2headtrack next</command></action></keybind>
+     <keybind key="C-A-equal"><action name="Execute"><command>q2headtrack more</command></action></keybind>
+     <keybind key="C-A-minus"><action name="Execute"><command>q2headtrack less</command></action></keybind>
+@@ -2278,7 +2279,7 @@ Q2VIS_EOF
  # file, and q2blit -G copies those rows into the panel framebuffer.  Same lens math as q2blit -v (bilinear instead of
  # nearest).  Writes --ready FILE after a self-test passes; exits non-zero on any failure (q2display then uses the CPU warp).
  #   q2gpuwarp [--xwd F] [--shm F] [--ready F] [-w 1832] [-h 1920] [-b 1060d0] [-s 95] [-t 240] [-d 0] [-f rgb|bgr] [--allow-sw]
@@ -20,14 +28,14 @@ index c129045..6b6905b 100644
  
  A = sys.argv[1:]
  def opt(name, default):
-@@ -2292,6 +2292,19 @@ MON, TMAX, DCTR = int(opt('-s', '95')) / 100.0, int(opt('-t', '240')) / 100.0, f
+@@ -2292,6 +2293,19 @@ MON, TMAX, DCTR = int(opt('-s', '95')) / 100.0, int(opt('-t', '240')) / 100.0, f
  SWAP = opt('-f', 'rgb') == 'bgr'
  ALLOW_SW = '--allow-sw' in A
  PW, PH, PPITCH, EW, EH = 1920, 3664, 7680, 1832, 1920
 +QUEST3 = os.path.exists('/opt/q3s/quest3')
 +if QUEST3: PW, PH, PPITCH, EW, EH = 4128, 2208, 16512, 2064, 2208
 +def quest3_settings():
-+    v = {'pitch': 2.085e-05, 'focal': 0.0299, 'k1': 0.45, 'k2': 0.5, 'up': 0.0, 'inward': None, 'tilt': None, 'flip': 1.0}
++    v = {'predict': 0.020, 'track': 1.0, 'pitch': 2.085e-05, 'focal': 0.0299, 'k1': 0.45, 'k2': 0.5, 'up': 0.0, 'inward': None, 'tilt': None, 'flip': 1.0}
 +    try:
 +        for line in open('/var/lib/q2/quest3-lens'):
 +            name, _, value = line.partition('=')
@@ -40,7 +48,16 @@ index c129045..6b6905b 100644
  
  def log(m):
      try:
-@@ -2547,6 +2560,25 @@ vec3 srcmap(float cx, float cy, float eye) {
+@@ -2421,7 +2435,7 @@ glGetProgramInfoLog = fn('glGetProgramInfoLog', None, u, i, vp, C.c_char_p)
+ glUseProgram = fn('glUseProgram', None, u)
+ glGetUniformLocation = fn('glGetUniformLocation', i, u, C.c_char_p)
+ glUniform1f = fn('glUniform1f', None, i, f); glUniform2f = fn('glUniform2f', None, i, f, f)
+-glUniform3f = fn('glUniform3f', None, i, f, f, f); glUniform1i = fn('glUniform1i', None, i, i)
++glUniformMatrix3fv = fn('glUniformMatrix3fv', None, i, i, C.c_ubyte, vp); glUniform3f = fn('glUniform3f', None, i, f, f, f); glUniform1i = fn('glUniform1i', None, i, i)
+ glGenFramebuffers = fn('glGenFramebuffers', None, i, C.POINTER(u))
+ glBindFramebuffer = fn('glBindFramebuffer', None, u, u)
+ glFramebufferTexture2D = fn('glFramebufferTexture2D', None, u, u, u, u, i)
+@@ -2547,6 +2561,61 @@ vec3 srcmap(float cx, float cy, float eye) {
    return vec3(sx, sy, 1.0);
  }
  '''
@@ -50,6 +67,7 @@ index c129045..6b6905b 100644
 +    COMMON = '''#version 120
 +uniform vec2 srcsz;
 +uniform float hh, aspect;
++uniform mat3 head;
 +const float EW = 2064.0, EH = 2208.0;
 +vec3 srcmap(float cx, float cy, float eye) {
 +  float x = ((cx + 0.5 - EW * 0.5) * %.9f - (eye < 0.5 ? %.9f : -%.9f)) / %.9f;
@@ -57,16 +75,51 @@ index c129045..6b6905b 100644
 +  float tl = eye < 0.5 ? %.9f : %.9f, ct = cos(tl), st = sin(tl), xt = x * ct - y * st;
 +  y = x * st + y * ct; x = xt;
 +  float rsq = x * x + y * y, sc = 1.0 + rsq * (%.6f + rsq * %.6f);
-+  float sx = (x * sc / hh * 0.5 + 0.5) * srcsz.x;
-+  float sy = (y * sc / (hh / aspect) * 0.5 + 0.5) * srcsz.y;
-+  if (rsq >= 1.0 || sx < 0.0 || sy < 0.0 || sx >= srcsz.x || sy >= srcsz.y) return vec3(0.0);
++  vec3 d = head * vec3(x * sc, -y * sc, -1.0);
++  if (rsq >= 1.0 || d.z > -0.05) return vec3(0.0);
++  float sx = (-d.x / d.z / hh * 0.5 + 0.5) * srcsz.x;
++  float sy = (d.y / d.z / (hh / aspect) * 0.5 + 0.5) * srcsz.y;
++  if (sx < 0.0 || sy < 0.0 || sx >= srcsz.x || sy >= srcsz.y) return vec3(0.0);
 +  return vec3(sx, sy, 1.0);
 +}
 +''' % (Q3L['pitch'], Q3L['inward'], Q3L['inward'], Q3L['focal'], Q3L['pitch'], Q3L['up'], Q3L['focal'], math.radians(Q3L['tilt']), -math.radians(Q3L['tilt']), Q3L['k1'], Q3L['k2'])
++class Head:
++    """Where the head looks, from q2headtrack: a 3x3 matrix for the shader, column after column; STILL without tracking."""
++    STILL = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
++    def __init__(s, path='/dev/shm/q2pose', predict=0.0, on=True):
++        s.path, s.predict, s.on, s.map, s.now, s.drawn, s.live, s.tried = path, predict, on, None, s.STILL, None, False, 0.0
++    def read(s, t=None):
++        t = t or time.time()
++        if s.map is None:
++            if not s.on or t - s.tried < 1: return None
++            s.tried = t
++            try:
++                with open(s.path, 'rb') as f: s.map = mmap.mmap(f.fileno(), 4096, access=mmap.ACCESS_READ)
++            except (OSError, ValueError): return None
++        for _ in range(20):
++            a = struct.unpack_from('<I', s.map, 0)[0]; v = struct.unpack_from('<8d', s.map, 8); good = struct.unpack_from('<d', s.map, 184)[0]
++            if a == struct.unpack_from('<I', s.map, 0)[0] and not a & 1: break
++        else: return None
++        if good != 1.0 or not -0.2 < t - v[4] < 0.25 or not all(map(math.isfinite, v)): return None
++        w, x, y, z = v[:4]; dt = min(max(t - v[4], 0.0), 0.05) + s.predict
++        rate = math.sqrt(sum(c * c for c in v[5:])); turn = rate * dt / 2
++        if turn > 1e-7:
++            k = math.sin(turn) / rate; a, b, c, d = math.cos(turn), v[5] * k, v[6] * k, v[7] * k
++            w, x, y, z = w*a - x*b - y*c - z*d, w*b + x*a + y*d - z*c, w*c - x*d + y*a + z*b, w*d + x*c - y*b + z*a
++        n = w*w + x*x + y*y + z*z
++        if n < 0.5: return None
++        k = 2 / n
++        return (1 - k*(y*y + z*z), k*(x*y + w*z), k*(x*z - w*y), k*(x*y - w*z), 1 - k*(x*x + z*z), k*(y*z + w*x), k*(x*z + w*y), k*(y*z - w*x), 1 - k*(x*x + y*y))
++    def moved(s):
++        m = s.read()
++        if (m is not None) != s.live:
++            s.live = m is not None; log('the desktop %s' % ('stays in place when the head turns' if s.live else 'moves with the head (no head tracking)'))
++        s.now = m or s.STILL
++        return s.drawn is None or max(abs(a - b) for a, b in zip(s.now, s.drawn)) > 0.0002
  LENSES = [63.0]   # mm apart
  def lens_distance(raw, points):
      """mm between the lenses of a Quest 3S, as Meta's libiad-utils.so has it: a straight line through three slider positions
-@@ -2573,7 +2605,7 @@ def slider():
+@@ -2573,7 +2642,7 @@ def slider():
              time.sleep(1)
      except (OSError, IndexError, ValueError, ZeroDivisionError) as e:
          log('lens slider not used, picture for %.1f mm: %r' % (LENSES[0], e))
@@ -75,7 +128,7 @@ index c129045..6b6905b 100644
      threading.Thread(target=slider, daemon=True).start()
  WARP = COMMON + '''
  uniform sampler2D src;
-@@ -2602,6 +2634,10 @@ void main() {   /* per panel row: bounding box of the source pixels it uses */
+@@ -2602,6 +2671,10 @@ void main() {   /* per panel row: bounding box of the source pixels it uses */
  }
  '''
  VERT = '#version 120\nvoid main() { gl_Position = gl_Vertex; }\n'
@@ -86,7 +139,15 @@ index c129045..6b6905b 100644
  
  if os.path.isdir('/opt/q3s'):   # the pointer, on pictures that do not come from Xvfb (which draws its own)
      WARP = WARP.replace('uniform float swaprb;', 'uniform float swaprb;\nuniform sampler2D cur;\nuniform vec4 curbox;').replace('  if (swaprb', '''  vec2 k = (m.xy + 0.5 - curbox.xy) / max(curbox.zw, 1.0);
-@@ -2637,22 +2673,26 @@ def draw():
+@@ -2625,6 +2698,7 @@ def program(fs):
+         b = C.create_string_buffer(4096); glGetProgramInfoLog(p, 4096, None, b)
+         die('program link: ' + b.value.decode(errors='replace')[:600])
+     glUseProgram(p)
++    if QUEST3: glUniformMatrix3fv(glGetUniformLocation(p, b'head'), 1, 0, (C.c_float * 9)(*Head.STILL))
+     for n, v in (('srcsz', (CW, CH)), ('dctr', DCTR), ('tmax', TMAX), ('hh', MON), ('aspect', CW / CH), ('lensin', (63.40085 - LENSES[0]) / 2000)):
+         l = glGetUniformLocation(p, n.encode())
+         if l >= 0:
+@@ -2637,26 +2711,31 @@ def draw():
      glDrawArrays(5, 0, 4)
  
  # 1) per-row source bounds (once)
@@ -128,7 +189,21 @@ index c129045..6b6905b 100644
  
  # 2) warp program, source texture, panel framebuffer
  pw = program(WARP)
-@@ -2753,8 +2793,11 @@ for attempt in range(3):
+ glUniform1i(glGetUniformLocation(pw, b'src'), 0)
++if QUEST3: lhead = glGetUniformLocation(pw, b'head'); HD = Head(predict=Q3L['predict'], on=Q3L['track'] != 0)
+ glUniform3f(glGetUniformLocation(pw, b'bg'), ((BG >> 16) & 255) / 255.0, ((BG >> 8) & 255) / 255.0, (BG & 255) / 255.0)
+ glUniform1f(glGetUniformLocation(pw, b'swaprb'), 1.0 if SWAP else 0.0)
+ ts = tex(CW, CH, 0x8058, 0x80E1, 0x1401, 0x2601)
+@@ -2710,6 +2789,8 @@ def kms_frame():
+                 if KST[j_] == 2: KST[j_] = 0     # lost answer: reuse
+             break
+     k_ = KST.index(0) if 0 in KST else 0
++    if QUEST3:
++        HD.moved(); HD.drawn = HD.now; glUniformMatrix3fv(lhead, 1, 0, (C.c_float * 9)(*HD.now))
+     glBindFramebuffer(FB, KFB[k_]); glDisable(0x0C11); draw(); glEnable(0x0C11); glFinish()
+     KST[k_] = 2; KLAST = k_
+     try: KSOCK.sendall(b'F %d\n' % k_)
+@@ -2753,8 +2834,11 @@ for attempt in range(3):
      if e:
          die('GL error 0x%x in the first frame' % e)
      tfull = time.time() - t0
@@ -142,7 +217,42 @@ index c129045..6b6905b 100644
      srcpx, diff = min(((v, max(abs(((cvt(v) >> s) & 255) - ((centre >> s) & 255)) for s in (0, 8, 16))) for v in srcs), key=lambda x: x[1])
      log('self-test %d: first full frame %.0f ms, border %s, centre %08x vs source %08x' %
          (attempt + 1, tfull * 1000, 'ok' if not bad else 'WRONG %s' % bad, centre, cvt(srcpx)))
-@@ -3089,6 +3132,26 @@ echo $$ > /run/q2display.pid
+@@ -3018,7 +3102,12 @@ while True:
+         cur_last = cp; ncur += 1
+     now = time.time()
+     x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, CW), min(y1, CH)
+-    if x1 > x0 and y1 > y0:
++    if QUEST3 and not (x1 > x0 and y1 > y0) and HD.moved():
++        if not kms_frame(): detach(); continue
++        nfr += 1; dt = time.time() - now; tsum += dt; rows += PH; tmax = max(tmax, dt)
++        while 2 in KST and time.time() - now < 0.025:   # the next one starts when this one is on the panel: no picture is drawn for nothing
++            if not kms_poll(0.004): break
++    elif x1 > x0 and y1 > y0:
+         t0 = now
+         upload(x0, y0, x1, y1)
+         if EGLMODE:
+@@ -3026,7 +3115,10 @@ while True:
+                 detach(); continue
+             nfr += 1; tsum += time.time() - t0; tlast = time.time(); rows += PH
+             dt = time.time() - t0; tmax = max(tmax, dt)
+-            if dt < PACE: time.sleep(PACE - dt)
++            if QUEST3 and HD.live:
++                while 2 in KST and time.time() - t0 < 0.025:
++                    if not kms_poll(0.004): break
++            elif dt < PACE: time.sleep(PACE - dt)
+             continue
+         rg = []
+         for e0, e1 in ((0, EW), (EW, PH)):     # each eye separately (a change touches rows in both)
+@@ -3051,7 +3143,7 @@ while True:
+         if EGLMODE: kms_poll(0.0)
+         if burst and now - tlast > 0.3:  # activity ended: post the touched rows once more (no GPU work)
+             post(burst); burst = None
+-        time.sleep(0.006)
++        time.sleep(0.003 if QUEST3 and HD.live else 0.006)
+     if now - tlog > 30:
+         if nfr:
+             log('%d frames in %.0f s, %.1f ms each (upload+render+readback), slowest %.0f ms, %d panel rows/frame, %d cursor moves' %
+@@ -3089,6 +3181,26 @@ echo $$ > /run/q2display.pid
  grep -q q2_gpuwarp=0 /proc/cmdline && M=cpu
  BA=$(cat /tmp/q2blitargs 2>/dev/null)
  XWD=/tmp/q2fb/Xvfb_screen0
@@ -150,7 +260,7 @@ index c129045..6b6905b 100644
 +  pkill -x q2blit 2>/dev/null
 +  n=0; while [ ! -f /tmp/q2glenv.done ] && [ $n -lt 450 ]; do sleep 0.2; n=$((n+1)); done
 +  arg() { echo " $BA " | grep -o -- " $1 [^ ]*" | head -n 1 | cut -d' ' -f3; }
-+  WA="-w $(arg -w) -h $(arg -h) -b $(arg -b) -s $(arg -s) -f $(arg -f)"
++  WA="-w $(arg -w) -h $(arg -h) -b 05070a -s $(arg -s) -f $(arg -f)"
 +  G=/opt/q2gpu; GE="LD_LIBRARY_PATH=$G/lib LIBGL_DRIVERS_PATH=$G/lib/dri GBM_BACKENDS_PATH=$G/lib/gbm __EGL_VENDOR_LIBRARY_FILENAMES=$G/share/glvnd/egl_vendor.d/50_mesa.json VK_ICD_FILENAMES=$G/share/vulkan/icd.d/freedreno_icd.aarch64.json"
 +  fails=0
 +  while [ $fails -lt 9 ]; do
@@ -169,7 +279,106 @@ index c129045..6b6905b 100644
  cpu_blit() {
    pkill -x q2blit 2>/dev/null; sleep 0.3
    /usr/bin/q2blit $BA $XWD >>/tmp/q2-blit.log 2>&1 &
-@@ -5379,8 +5442,14 @@ Q2VRDASH_EOF
+@@ -3947,7 +4059,8 @@ import math, os, select, signal, struct, sys, time
+ 
+ PIDF = '/run/q2headtrack.pid'
+ TRIG = '/dev/shm/q2ht-'     # hotkeys run as the desktop user: they drop a trigger file, the root daemon picks it up
+-if len(sys.argv) > 1 and sys.argv[1] in ('recenter', 'next', 'more', 'less'):
++QUEST3 = os.path.exists('/opt/q3s/quest3')
++if len(sys.argv) > 1 and sys.argv[1] in ('recenter', 'next', 'more', 'less', 'hold', 'remount'):
+     open(TRIG + sys.argv[1], 'w').close()
+     sys.exit(0)
+ 
+@@ -4002,6 +4115,7 @@ if not FAKE:
+ # command; it does not acquire image pixels. This process remains the sole
+ # SyncBoss owner.
+ def _camera_enabled():
++    if QUEST3: return False
+     if 'Q2HT_CAMERA' in os.environ:
+         return os.environ.get('Q2HT_CAMERA', '').strip() == '1'
+     try:
+@@ -4362,7 +4476,23 @@ def to_head(v, m):
+ DEFAULT = ((1, 0, 0), (0, 0, 1))
+ ORIENTS = [DEFAULT] + [(u, f) for u in AX for f in AX if sum(x*y for x, y in zip(u, f)) == 0 and (u, f) != DEFAULT]
+ MAPF = '/var/lib/q2/imu_map2'
++# Quest 3: how the sensor sits is measured once by q3headcal (up and forward in the sensor's own axes)
++MOUNTF = '/var/lib/q2/imu-mount'
++MOUNT = None
++def load_mount():
++    global MOUNT
++    MOUNT = None
++    if not QUEST3: return
++    try:
++        v = [float(x) for x in open(MOUNTF).read().split()]
++        if len(v) != 6 or not all(math.isfinite(x) for x in v): raise ValueError('six numbers wanted')
++        up = unit(v[:3]); d_ = sum(a * b for a, b in zip(up, v[3:])); fwd = unit([b - d_ * a for a, b in zip(up, v[3:])])
++        MOUNT = (cross(fwd, up), up, fwd)
++    except (OSError, ValueError) as e:
++        log('head tracking waits for its calibration (Ctrl+Alt+K): %s' % e)
++load_mount()
+ def m_of(i):
++    if MOUNT: return MOUNT
+     u, f = ORIENTS[i % len(ORIENTS)]; return (cross(f, u), u, f)
+ state = {'k': 0, 'recenter': False, 'remap': False}
+ try:
+@@ -4391,7 +4521,7 @@ def _on_term(*a):
+ 
+ signal.signal(signal.SIGTERM, _on_term)
+ signal.signal(signal.SIGINT, _on_term)
+-for f in ('recenter', 'next', 'more', 'less'):
++for f in ('recenter', 'next', 'more', 'less', 'hold', 'remount'):
+     try: os.unlink(TRIG + f)
+     except Exception: pass
+ # look-ahead: the published orientation is predicted this far ahead (gyro rate x time) to hide the display delay;
+@@ -4409,6 +4539,12 @@ def poll_triggers():
+             try:
+                 os.makedirs(os.path.dirname(PREDF), exist_ok=True); open(PREDF, 'w').write('%d\n' % state['pred'])
+             except Exception: pass
++    if QUEST3:
++        if os.path.exists(TRIG + 'remount'):
++            os.unlink(TRIG + 'remount'); load_mount(); state['remap'] = state['recenter'] = True
++            try: os.unlink(TRIG + 'hold')
++            except OSError: pass
++        state['hold'] = os.path.exists(TRIG + 'hold')
+     if os.path.exists(TRIG + 'recenter'):
+         os.unlink(TRIG + 'recenter'); state['recenter'] = True
+     if os.path.exists(TRIG + 'next'):
+@@ -4503,7 +4639,7 @@ log('calibrated from %d samples: accel %+.2f %+.2f %+.2f g ; gyro bias %+.2f %+.
+     % (n, acc_m[0], acc_m[1], acc_m[2], bias[0], bias[1], bias[2], state['k'], axes_str(M),
+        '' if level else ' ; headset not upright (lying down?) - will recenter once it is worn'))
+ pending_auto = not level; level_t = 0.0
+-if not FAKE and os.environ.get('Q2HT_CTL', '1') != '0': CST['ready'] = True; beacon()
++if not FAKE and not QUEST3 and os.environ.get('Q2HT_CTL', '1') != '0': CST['ready'] = True; beacon()
+ 
+ # initial orientation: tilt from gravity, yaw 0
+ def tilt_quat(acc_head):
+@@ -4514,13 +4650,14 @@ def tilt_quat(acc_head):
+     return (math.cos(ang / 2), ax[0]*math.sin(ang / 2), ax[1]*math.sin(ang / 2), ax[2]*math.sin(ang / 2))
+ q = tilt_quat(to_head(acc_m, M))
+ BW = dict(n=0, t=0.0, s=[0.0, 0.0, 0.0], q=[0.0, 0.0, 0.0], moving=False, fixed=cal_ok, far=[], saved=time.time())
++RAW = [list(acc_m), [0.0, 0.0, 0.0]]
+ KP = 1.0; still = 0.0; last_t = None; tpub = 0.0; tstat = time.time(); D2R = math.pi / 180
+ nt = 0
+ for t, a, g in gen:
+     nt += 1
+     if nt % 50 == 0: poll_triggers()
+     if state['remap']:
+-        state['remap'] = False; M = m_of(state['k']); q = tilt_quat(to_head(a, M)); save_map()
++        state['remap'] = False; M = m_of(state['k']); q = tilt_quat(to_head(a, M)); QUEST3 or save_map()
+         log('mounting #%d now: head axes %s' % (state['k'], axes_str(M)))
+     if state['recenter']:
+         state['recenter'] = False
+@@ -4600,6 +4737,9 @@ for t, a, g in gen:
+             if ang > 1e-9:
+                 sn = math.sin(ang / 2) / (ang / pdt)
+                 qp = qnorm(qmul(q, (math.cos(ang / 2), wf[0]*sn, wf[1]*sn, wf[2]*sn)))
++        if QUEST3:   # for q3headcal: counter, up and turning rate as the sensor gives them; and is the pose good for the picture?
++            RAW[0] = [0.97 * o + 0.03 * n_ for o, n_ in zip(RAW[0], a)]; RAW[1] = [0.9 * o + 0.1 * (n_ - b) for o, n_, b in zip(RAW[1], g, bias)]
++            struct.pack_into('<8d', pm, 128, nt, *RAW[0], *RAW[1], 1.0 if MOUNT and not state.get('hold') else 0.0)
+         publish(qp, wf, now); HEAD['q'] = q        # desk-223: SteamVR predicts from this rate: the lightly smoothed one
+     if now - tstat > 10:
+         tstat = now
+@@ -5379,8 +5519,14 @@ Q2VRDASH_EOF
  import fcntl, mmap, os, struct, sys, time
  
  OUT = []
@@ -184,7 +393,7 @@ index c129045..6b6905b 100644
      if len(OUT) > 4000: OUT[2000:3000] = ['...']   # desk-440: q2kmsd runs for days; keep the start and the newest
  LOGF = {'test': '/var/log/q2/kms-test.txt', 'serve': '/var/log/q2/kmsd.txt'}.get(sys.argv[1] if len(sys.argv) > 1 else '', '/var/log/q2/kms.txt')
  def save(sync=True):   # sync=False: no wait for the flash - from the display loop while VR frames are due
-@@ -5434,7 +5503,9 @@ def getprops(fd, obj, otype):
+@@ -5434,7 +5580,9 @@ def getprops(fd, obj, otype):
          res[name] = (pid, val)
      return res
  
@@ -194,7 +403,7 @@ index c129045..6b6905b 100644
      # DRM_IOCTL_MODE_ATOMIC 0xBC: flags, count_objs, objs_ptr, count_props_ptr, props_ptr, prop_values_ptr, reserved, user_data
      import ctypes
      objs = list(objprops.keys())
-@@ -5877,7 +5948,10 @@ def serve(fd, info):
+@@ -5877,7 +6025,10 @@ def serve(fd, info):
      def fail(why):
          P('kmsd: NOT taking over: %s' % why); save()
          open('/run/q2kms.failed', 'w').write(why + '\n'); sys.exit(2)
@@ -206,7 +415,7 @@ index c129045..6b6905b 100644
      crtc = info['crtcs'][0] if info['crtcs'] else 0
      if not con: fail('no connected display (crtc %d)' % crtc)
      q3s = os.path.exists('/etc/q3s')   # another display engine: its registers are not read, the mode is set by us
-@@ -5885,13 +5959,13 @@ def serve(fd, info):
+@@ -5885,13 +6036,13 @@ def serve(fd, info):
      if modeset:
          # kexec: nothing handed the lit panel over (no cont-splash), so the CRTC is off - switch it on ourselves
          # with the panel's own 90 Hz mode (DSI-1 lists 120/90/72/60; never anything else)
@@ -223,7 +432,7 @@ index c129045..6b6905b 100644
      try:
          en, ht, vt = (1, 432, 4916) if modeset else intf_timing()
      except Exception as e:
-@@ -5938,10 +6012,9 @@ def serve(fd, info):
+@@ -5938,10 +6089,9 @@ def serve(fd, info):
          while not os.path.exists('/run/q2kms.go'):
              if os.path.exists('/run/q2kms.giveup'): fail('the desktop stopped waiting')
              time.sleep(0.05)
@@ -235,7 +444,7 @@ index c129045..6b6905b 100644
      off = struct.unpack_from('<Q', ioctl(fd, IOWR(0xB3, 16), struct.pack('<IIQ', handle, 0, 0)), 8)[0]
      mm = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=off)
      try:   # start with the desktop frame the GPU warp left, else black
-@@ -5998,6 +6071,7 @@ def serve(fd, info):
+@@ -5998,6 +6148,7 @@ def serve(fd, info):
          blob = struct.unpack_from('<I', ioctl(fd, IOWR(0xBD, 16), struct.pack('<QII', ctypes.addressof(rb), 68, 0)), 12)[0]
          switch_on = {crtc: [(cp['MODE_ID'][0], blob), (cp['ACTIVE'][0], 1)],
                       con['id']: [(getprops(fd, con['id'], 0xc0c0c0c0)['CRTC_ID'][0], crtc)]}
@@ -243,7 +452,7 @@ index c129045..6b6905b 100644
      else:
          try:
              ioctl(fd, IOWR(0xA2, 104), struct.pack('<QIIIIIII', ctypes.addressof(conarr), 1, crtc, fb, 0, 0, 0, 1) + mraw)
-@@ -6011,22 +6085,25 @@ def serve(fd, info):
+@@ -6011,22 +6162,25 @@ def serve(fd, info):
      if q3s:
          ids = sorted(p['id'] for p in info['planes'] if p['poss'] & (1 << info['crtcs'].index(crtc)) and 'SRC_X' in p['props'])
          pairs = [(a, b) for a in ids for b in ids if a < b][:40]
@@ -278,7 +487,7 @@ index c129045..6b6905b 100644
      try:
          if q3s: raise OSError('not read on a Quest 3S')
          en, ht, vt = intf_timing()
-@@ -6057,7 +6134,7 @@ def serve(fd, info):
+@@ -6057,7 +6211,7 @@ def serve(fd, info):
      open('/run/q2kms.ready', 'w').write('-K %s\n' % sp)
      P('kmsd: ready - q2blit -K %s draws into the scanout buffer (%s)' % (sp, 'split' if split else 'one plane')); save()
      try:
@@ -287,7 +496,7 @@ index c129045..6b6905b 100644
      except Exception:
          pass
      # desk-160: zero-copy VR.  The VR display layer (inside vrcompositor) gets VRN extra scanout buffers as dma-bufs,
-@@ -6074,12 +6151,12 @@ def serve(fd, info):
+@@ -6074,12 +6228,12 @@ def serve(fd, info):
      # free for the GPU).  The compositor then draws its final (lens-distorted) image with fewer pixels - that pass was
      # 7 million pixels per frame.  Which planes can scale is tested here (TEST_ONLY commits: nothing is changed).
      def pair_req(pair, fbid, sw, sh):
@@ -304,7 +513,7 @@ index c129045..6b6905b 100644
              if 'zpos' in pp: d[pid].append((pp['zpos'][0], 0))
          return d
      def off_req(pair, keep=()):
-@@ -6091,19 +6168,20 @@ def serve(fd, info):
+@@ -6091,19 +6245,20 @@ def serve(fd, info):
      scale_pair = None
      if split:
          try:
@@ -330,7 +539,7 @@ index c129045..6b6905b 100644
              drop_fbs([[th, tfb, -1]])   # was only tested with, never shown (16 MB)
          except OSError as e:
              P('kmsd: scaling test: %s' % e)
-@@ -6172,8 +6250,7 @@ def serve(fd, info):
+@@ -6172,8 +6327,7 @@ def serve(fd, info):
              req = pair_req(vr['pair'], vr['fbs'][k], vr['w'], vr['h'])
              req.update(off_req(split, keep=vr['pair']))
          else:
@@ -340,7 +549,7 @@ index c129045..6b6905b 100644
          atomic(fd, req, flags)
          vr['first'] = False
      def vr_end(why):
-@@ -6237,7 +6314,7 @@ def serve(fd, info):
+@@ -6237,7 +6391,7 @@ def serve(fd, info):
          if kind == 'desktop' and vcl and vr and vr.get('kind') == 'vr':
              c.sendall(b'BUSY\n'); c.close(); return
          if load and kind == 'vr': load_until = min(load_until, time.monotonic() + 20)   # its first picture ends the loading picture
@@ -349,7 +558,7 @@ index c129045..6b6905b 100644
              c.sendall(b'NOVR\n'); c.close(); P('kmsd: VR display %dx%d refused' % (w, h)); return
          pair = split if (w, h) == (W, H) else scale_pair
          if not pair:
-@@ -6256,7 +6333,7 @@ def serve(fd, info):
+@@ -6256,7 +6410,7 @@ def serve(fd, info):
          socket.send_fds(c, [('VRBUF %d %d %d %d %d\n' % (VRN, w, h, pitch_, size_)).encode()], [m[2] for m in made])
          vcl = c; vr = dict(pair=pair, w=w, h=h, fbs=fbs_, first=True, kind=kind)
          if kind == 'vr': desk_blit(True)
@@ -658,21 +867,40 @@ index f81fce2..da0d6d9 100644
  		infd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
  		if (infd < 0) { perror("/dev/kmsg"); return 1; }
 diff --git a/quest3s/hardware.sh b/quest3s/hardware.sh
-index 12ff573..a474c7b 100644
+index 12ff573..b2f9e68 100644
 --- a/quest3s/hardware.sh
 +++ b/quest3s/hardware.sh
-@@ -1,5 +1,9 @@
+@@ -1,5 +1,19 @@
  #!/bin/sh
  # /opt/q3s/hardware (q3s-hardware.service): battery, Wi-Fi and Bluetooth.
-+if [ -e /opt/q3s/quest3 ]; then ( while :; do
-+  for p in /sys/class/power_supply/*; do echo "q3s-power: ${p##*/} $(cat $p/capacity 2>/dev/null)% $(cat $p/status 2>/dev/null) $(cat $p/current_now 2>/dev/null) uA" > /dev/kmsg; done
-+  for z in /sys/class/thermal/thermal_zone*; do case $(cat $z/type) in surf-virt-usr|batt-virt-usr|soc-usr) echo "q3s-power: $(cat $z/type) $(cat $z/temp 2>/dev/null)" > /dev/kmsg ;; esac; done
-+  sleep 60; done ) & fi
++if [ -e /opt/q3s/quest3 ]; then ( n=0; while :; do
++  U=/sys/class/power_supply/usb
++  if [ -e $U/input_current_limit ]; then   # the ADSP's charger starts at 100 mA; a PC gives 900 mA on USB 3, 500 mA on USB 2
++    case $(cat /sys/class/udc/*/current_speed) in super*) want=900000 ;; high-speed) want=500000 ;; *) want= ;; esac
++    have=$(cat $U/input_current_limit)
++    [ -z "$want" ] || [ "${have:-0}" = $want ] || {
++      echo $want > $U/input_current_limit; now="USB $(cat /sys/class/udc/*/current_speed), limit $have, asked for $want uA, now $(cat $U/input_current_limit)"
++      [ "$now" = "$said" ] || { said=$now; echo "q3s-power: $now" > /dev/kmsg; }
++    }
++  fi
++  n=$((n + 1)); [ $((n % 6)) = 1 ] || { sleep 10; continue; }
++  for p in /sys/class/power_supply/*; do echo "q3s-power: ${p##*/} $(cat $p/capacity 2>/dev/null)% $(cat $p/status 2>/dev/null) $(cat $p/current_now 2>/dev/null) uA $(cat $p/online 2>/dev/null) $(cat $p/usb_type 2>/dev/null)" > /dev/kmsg; done
++  for z in /sys/class/thermal/thermal_zone*; do case $(cat $z/type) in sys-therm-0|chg-usr|soc-usr) echo "q3s-power: $(cat $z/type) $(cat $z/temp 2>/dev/null)" > /dev/kmsg ;; esac; done
++  sleep 10; done ) & fi
  for p in /sys/devices/system/cpu/cpufreq/policy*; do echo schedutil > $p/scaling_governor; done   # it starts at full speed, always
  
  # Wi-Fi and Bluetooth are one chip. It starts with Bluetooth's half powered, and then the router does not confirm any of Wi-Fi's
+@@ -20,7 +34,7 @@ i=0; until [ -e /sys/class/net/wlan0 ]; do i=$((i+1)); [ $i -gt 30 ] && { echo "
+ 
+ i=0; until nmcli -t -f DEVICE,STATE dev 2>/dev/null | grep -q '^wlan0:connected'; do i=$((i+1)); [ $i -gt 30 ] && { echo "Wi-Fi is not connected"; break; }; sleep 1; done
+ 
+-echo 500000 > /sys/class/power_supply/usb/input_current_limit   # what a PC's USB port gives; the charger starts at 100 mA. The ADSP makes this file, 17 s after the start
++[ -e /opt/q3s/quest3 ] || echo 500000 > /sys/class/power_supply/usb/input_current_limit   # what a PC's USB port gives; the charger starts at 100 mA. The ADSP makes this file, 17 s after the start
+ 
+ bt 0; sleep 1
+ exec /usr/bin/q3sbtattach /dev/ttyHS0 8
 diff --git a/quest3s/init-ramtest b/quest3s/init-ramtest
-index 8a6927b..64c242b 100644
+index 8a6927b..1abe8cf 100644
 --- a/quest3s/init-ramtest
 +++ b/quest3s/init-ramtest
 @@ -15,12 +15,19 @@ exec </dev/null >/dev/kmsg 2>&1
@@ -711,7 +939,8 @@ index 8a6927b..64c242b 100644
  echo q3s-ramtest > $G/strings/0x409/serialnumber; echo "Quest 3S serial console" > $G/strings/0x409/product
 +[ ! -e /etc/quest3 ] || { echo quest3-steamos > $G/strings/0x409/serialnumber; echo "Quest 3 SteamOS console" > $G/strings/0x409/product; }
  echo ACM > $G/configs/c.1/strings/0x409/configuration
- echo 500 > $G/configs/c.1/MaxPower   # the default of 2 mA keeps the charger at 100 mA: the battery ran down on the cable
+-echo 500 > $G/configs/c.1/MaxPower   # the default of 2 mA keeps the charger at 100 mA: the battery ran down on the cable
++echo $([ -e /etc/quest3 ] && echo 900 || echo 500) > $G/configs/c.1/MaxPower   # the default of 2 mA keeps the charger at 100 mA: the battery ran down on the cable
  ln -s $G/functions/acm.usb0 $G/configs/c.1/
 -if [ -e /etc/q3s ]; then   # a network link next to it; another product number, or Windows keeps the driver for the console alone
 +if [ -e /etc/q3s ] || [ -e /etc/quest3 ]; then   # a network link next to it; another product number, or Windows keeps the driver for the console alone
@@ -734,13 +963,17 @@ index 8a6927b..64c242b 100644
  mkdir /tmp/report; cd /tmp/report
  cp /sys/firmware/fdt fdt.dtb
  for f in cmdline bootconfig modules interrupts iomem partitions; do cat /proc/$f > $f; done
-@@ -102,11 +121,11 @@ old_names() {
+@@ -102,11 +121,14 @@ old_names() {
  
  steamos() {
    # Wi-Fi, sound, cameras, video, SyncBoss, when the image has their firmware (--add). q3s-sound.service starts the ADSP.
 -  if [ -e /lib/firmware/adsp.mdt ]; then
+-    for m in $(cat /lib/modules/modules.load.late); do insmod /lib/modules/$m || L "$m did not load"; done
 +  if [ -e /lib/firmware/adsp.mdt ] || { [ -e /etc/quest3 ] && [ -d /lib/firmware/qca6490 ]; }; then
-     for m in $(cat /lib/modules/modules.load.late); do insmod /lib/modules/$m || L "$m did not load"; done
++    for m in $(cat /lib/modules/modules.load.late); do
++      grep -q quest3_basic=1 /proc/cmdline && grep -qx $m /etc/quest3-extra-modules && continue
++      insmod /lib/modules/$m || L "$m did not load"
++    done
      mdev -s
    fi
 -  [ -x /bin/qscreen ] && /bin/qscreen -r 270 -k > /tmp/qscreen.log 2>&1 &   # the log as text, until the desktop is ready (q3skms)
@@ -748,8 +981,53 @@ index 8a6927b..64c242b 100644
    ip link set lo up; ip link set usb0 up
    L "SteamOS: waiting for tools/q3s_serve.py on the PC"
    min=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^q3s_minutes=//p')
+diff --git a/quest3s/sound.sh b/quest3s/sound.sh
+index bd0df06..fe09bed 100644
+--- a/quest3s/sound.sh
++++ b/quest3s/sound.sh
+@@ -2,22 +2,34 @@
+ # /opt/q3s/sound (q3s-sound.service): starts the ADSP with the two Meta programs its audio part waits for, then plays
+ # what comes into the pipe /run/q3s-sound (48 kHz, stereo, 16 bit).
+ A=/opt/q3s/android
++L() { echo "$*"; [ ! -e /opt/q3s/quest3 ] || echo "q3s-sound: $*" > /dev/kmsg; }
++if [ -e /opt/q3s/quest3 ]; then
++  i=0; until [ -e /run/q3s/extras.ready ]; do i=$((i+1)); [ $i -gt 600 ] && { L "no files for charging and sound from the PC"; exit 0; }; sleep 1; done
++  L "starting the audio processor"
++fi
+ in_android() { LD_LIBRARY_PATH=/vendor/lib64:/system/lib64 exec chroot $A "$@"; }
+ mkdir -p $A/dev $A/sys $A/proc $A/data/vendor/audio
+ for d in dev sys proc; do mountpoint -q $A/$d || mount --rbind /$d $A/$d; done
+ mkdir -p $A/vendor/firmware; cp /opt/q3s/firmware/*.jsn $A/vendor/firmware/
+-chmod 666 /dev/adsprpc-smd* /dev/dma_heap/*
++chmod 666 /dev/adsprpc-smd* /dev/dma_heap/*; chmod 644 /dev/urandom /dev/random
+ # the kernel holds the sound card back until the microphones' lock has a driver: give it one that does nothing
+ D=/sys/bus/platform/devices/vendor:sensorlock
+-[ -e $D/driver ] || { echo alarmtimer > $D/driver_override; echo vendor:sensorlock > /sys/bus/platform/drivers_probe; }
++[ -e /opt/q3s/quest3 ] || [ -e $D/driver ] || { echo alarmtimer > $D/driver_override; echo vendor:sensorlock > /sys/bus/platform/drivers_probe; }
+ 
+ in_android /vendor/bin/pd-mapper & sleep 1
+ grep -q running /sys/class/remoteproc/remoteproc0/state || echo 1 > /sys/kernel/boot_adsp/boot
+-sleep 3
++sleep 3; L "audio processor: $(cat /sys/class/remoteproc/remoteproc0/state)"
+ in_android /vendor/bin/audioadsprpcd audiopd &
+-i=0; until grep -q '^ *0 ' /proc/asound/cards; do i=$((i+1)); [ $i -gt 20 ] && { echo "no sound card"; exit 1; }; sleep 1; done
+-mix() { ( in_android /system/bin/tinymix "$@" ) > /dev/null; }
++i=0; until grep -q '^ *0 ' /proc/asound/cards; do i=$((i+1)); [ $i -gt 20 ] && { L "no sound card; waiting for: $(cat /sys/kernel/debug/devices_deferred 2>/dev/null | tr '\n\t' '| ' | cut -c1-600)"; [ -e /opt/q3s/quest3 ] || exit 1; while :; do sleep 60; done; }; sleep 1; done
++L "sound card: $(sed -n '1p' /proc/asound/cards)"
++T=/system/bin/tinymix; [ -e $A$T ] || T=/vendor/bin/tinymix
++mix() { if [ -e $A$T ]; then ( in_android $T "$@" ); else amixer -q -c 0 cset "name=$1" "$2"; fi > /dev/null || L "mixer: $1 was not set"; }
+ for s in Left Right; do mix "${s}Spk DAI Sel Mux" $s; mix "${s}Spk Speaker Volume" 3; mix "${s}Spk Digital Volume" 127; done
+ P=/run/q3s-sound; [ -p $P ] || mkfifo -m 666 $P
+-echo "ready: $P"
++L "ready: $P"
++[ -e /opt/q3s/quest3 ] && while :; do
++  ( in_android /vendor/bin/q3stone - 0.1 ) < $P 2>&1 | tee /var/log/q3s/sound.log | grep -E '^(agm_|no |[0-9]+ (of|connections))|dlopen|CANNOT LINK| E ' | grep -v ': 0$' |
++    awk 'n++ < 25' | while read -r l; do L "$l"; done
++  grep -q 'buffers refused' /var/log/q3s/sound.log || sleep 5
++done
+ while :; do ( in_android /vendor/bin/q3stone - 0.1 ) < $P 2>&1 | grep -E "refused|: -"; done
 diff --git a/quest3s/steamos-root.sh b/quest3s/steamos-root.sh
-index 2e0c8d3..c4e500e 100644
+index 2e0c8d3..16080d4 100644
 --- a/quest3s/steamos-root.sh
 +++ b/quest3s/steamos-root.sh
 @@ -2,6 +2,7 @@
@@ -773,11 +1051,70 @@ index 2e0c8d3..c4e500e 100644
  mkdir -p $NR/var/lib/q3s; : > $NR/var/lib/q3s/nometabus   # the port's VR profile never lets the GPU sleep
  # SteamVR: 90 Hz, a sharper picture (the Quest 2 has 72 Hz and 65 %) and the 3S's own controllers. Who chose something else keeps it.
  # The two marks are the port's: without them its first start deletes panelscale.
+@@ -114,8 +121,16 @@ ln -sf ../q3s-hardware.service ../q3s-remote.service $W/multi-user.target.wants/
+ 
+ mkdir -p $W/sysinit.target.wants; ln -sf ../q3s-console.service ../q3s-watch.service $W/sysinit.target.wants/
+ # Sound: the DSP plays only for Qualcomm's Android libraries, so a small Android root (--add, /android) holds them.
+-if [ -d /android ]; then
+-  mkdir -p $Q/android; cp -a /android/. $Q/android/; cp /etc/q3s-sound $Q/sound; chmod 755 $Q/sound
++rm -f $W/*.wants/q3s-sound.service $W/*.wants/q3s-extras.service $W/*.wants/q3s-motion.service $NR/etc/pipewire/pipewire-pulse.conf.d/q3s.conf
++if [ -d /android ] || { [ -e /etc/quest3 ] && ! grep -q quest3_basic=1 /proc/cmdline; }; then
++  [ ! -d /android ] || { mkdir -p $Q/android; cp -a /android/. $Q/android/; }
++  cp /etc/q3s-sound $Q/sound; chmod 755 $Q/sound
++  if [ -e /etc/quest3 ]; then   # Meta's files for the DSP come from the PC over the cable; the head tracker reads the SyncBoss
++    cp /etc/q3extras $Q/extras; cp /etc/q3stone $Q/q3stone; cp /etc/q3headcal $NR/usr/bin/q3headcal; chmod 755 $Q/extras $Q/q3stone $NR/usr/bin/q3headcal
++    printf '[Unit]\nDescription=Quest 3: files for charging and sound from the PC\n[Service]\nExecStart=/opt/q3s/extras\nRestart=on-failure\nRestartSec=3\n' > $W/q3s-extras.service
++    printf '[Unit]\nDescription=Quest 3: head rotation\n[Service]\nExecStart=/usr/bin/q3sheadtrack\nRestart=on-failure\nRestartSec=20\nStandardOutput=null\n' > $W/q3s-motion.service
++    ln -sf ../q3s-extras.service ../q3s-motion.service $W/multi-user.target.wants/
++  fi
+   cat > $W/q3s-sound.service <<'UNIT'
+ [Unit]
+ Description=Quest 3S: audio DSP and speakers
+@@ -128,6 +143,7 @@ RestartSec=10
+ StartLimitBurst=3
+ UNIT
+   ln -sf ../q3s-sound.service $W/multi-user.target.wants/
++  [ ! -e /etc/quest3 ] || { mkdir -p $NR/etc/udev/rules.d; echo 'SUBSYSTEM=="sound", KERNEL=="card0", ENV{ACP_IGNORE}="1"' > $NR/etc/udev/rules.d/89-q3s-sound.rules; }   # it plays only through q3stone
+   # the speakers as SteamOS's output; the pipe has to be there before the desktop's sound server
+   mkfifo -m 666 /run/q3s-sound
+   mkdir -p $NR/etc/pipewire/pipewire-pulse.conf.d
 diff --git a/tools/q3s_serve.py b/tools/q3s_serve.py
-index 37d7461..ebabf8e 100644
+index 37d7461..243a3f9 100644
 --- a/tools/q3s_serve.py
 +++ b/tools/q3s_serve.py
-@@ -156,7 +156,7 @@ def main():
+@@ -10,6 +10,7 @@ The headset's whole log goes to quest3s/logs/<date>-steamos/kernel.log while it
+ Looks for the headset on every network link of this PC until it answers, then serves until the headset restarts.
+ Needs no administrator rights: Windows gives every link an IPv6 address by itself, and the PC is the one that connects.
+ """
++import hashlib
+ import mmap
+ import os
+ import socket
+@@ -132,6 +133,23 @@ def save_log(link, path):
+             pass
+ 
+ 
++def send_extras(path):
++    """Meta's own files for the audio DSP, copied from this headset (Quest 3): sent when the headset has other ones or none."""
++    try:
++        with open(path, 'rb') as f:
++            data = f.read()
++        with find(PORT + 4) as link:
++            link.sendall(hashlib.sha256(data).digest() + struct.pack('>Q', len(data)))
++            if receive(link, 1) == b'S':
++                print(f'sending the files for charging and sound: {len(data) >> 20} MiB', flush=True)
++                link.sendall(data)
++                print('charging and sound:', 'files arrived' if receive(link, 1) == b'K' else 'the headset did not take the files', flush=True)
++            else:
++                print('charging and sound: the headset has the files', flush=True)
++    except OSError as e:
++        print('charging and sound:', e, flush=True)
++
++
+ def find(port=PORT):
+     while True:
+         for index, _ in socket.if_nameindex():
+@@ -156,10 +174,12 @@ def main():
      link = find()
      print(f'{time.strftime("%X")} connected', flush=True)
      link.sendall(b'Q3SDISK1' + struct.pack('>Q', disk.size))
@@ -786,3 +1123,8 @@ index 37d7461..ebabf8e 100644
      os.makedirs(logs, exist_ok=True)
      threading.Thread(target=lambda: save_log(find(PORT + 1), os.path.join(logs, 'kernel.log')), daemon=True).start()
      print('log:', logs, flush=True)
++    if os.path.isfile(os.environ.get('Q3_EXTRAS', '')):
++        threading.Thread(target=send_extras, args=(os.environ['Q3_EXTRAS'],), daemon=True).start()
+     try:
+         while answer(disk, link):
+             pass

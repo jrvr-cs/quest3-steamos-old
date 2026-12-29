@@ -1,5 +1,6 @@
 import sys
 
+import extras
 from common import ROOT, find_tool, run
 
 FOLDERS = ("/vendor/firmware", "/odm/firmware")
@@ -48,7 +49,8 @@ def main():
     missing = [n for n in REQUIRED if n not in got]
     if missing:
         sys.exit(f"Not readable on this headset: {', '.join(missing)}")
-    print(f"{len(got) + radio} files copied. They belong to Qualcomm and Meta: do not share this folder.")
+    extras.save(adb, ready[0])
+    print(f"{len(got) + radio} files copied. They belong to Qualcomm and Meta: do not share the folders firmware and extras.")
 
 
 if __name__ == "__main__":

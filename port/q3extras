@@ -1,0 +1,124 @@
+#!/usr/bin/python3
+import hashlib
+import os
+import shutil
+import socket
+import struct
+import sys
+import tarfile
+import time
+
+HOME = os.environ.get("Q3_HOME", "/opt/q3s")
+READY = os.environ.get("Q3_READY", "/run/q3s/extras.ready")
+PORT = int(os.environ.get("Q3_PORT", "10813"))
+LINK = os.environ.get("Q3_LINK", "usb0")
+
+
+def log(text):
+    try:
+        with open("/dev/kmsg", "w") as f:
+            f.write(f"q3s-extras: {text}\n")
+    except OSError:
+        pass
+    print(text, flush=True)
+
+
+def receive(link, count, keep):
+    left = count
+    while left:
+        piece = link.recv(min(left, 1 << 20))
+        if not piece:
+            raise OSError("the PC stopped sending")
+        keep(piece)
+        left -= len(piece)
+
+
+def read(link, count):
+    data = bytearray()
+    receive(link, count, data.extend)
+    return bytes(data)
+
+
+def unpack(path):
+    new = f"{HOME}/android.new"
+    shutil.rmtree(new, ignore_errors=True)
+    os.makedirs(new)
+    with tarfile.open(path) as tar:
+        for item in tar:
+            parts = item.name.split("/")
+            if not item.isfile() or ".." in parts or parts[0] not in ("android", "firmware"):
+                raise ValueError(f"unexpected file {item.name}")
+            target = f"{new}/{'/'.join(parts[1:])}" if parts[0] == "android" else f"{HOME}/firmware/{parts[-1]}"
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as f:
+                shutil.copyfileobj(tar.extractfile(item), f)
+            os.chmod(target, item.mode & 0o755)
+    if os.path.isdir(f"{HOME}/android"):
+        shutil.rmtree(f"{HOME}/android")
+    os.rename(new, f"{HOME}/android")
+
+
+def ready():
+    program = f"{HOME}/q3stone"
+    if os.path.exists(program):
+        shutil.copy(program, f"{HOME}/android/vendor/bin/q3stone")
+        os.chmod(f"{HOME}/android/vendor/bin/q3stone", 0o755)
+    os.makedirs(os.path.dirname(READY), exist_ok=True)
+    open(READY, "w").close()
+
+
+def serve(link):
+    mark = f"{HOME}/extras.version"
+    digest, size = struct.unpack(">32sQ", read(link, 40))
+    try:
+        with open(mark) as f:
+            have = f.read().strip()
+    except OSError:
+        have = ""
+    if have == digest.hex() and os.path.isdir(f"{HOME}/android"):
+        link.sendall(b"H")
+        return "files are here already"
+    if size > 400_000_000:
+        raise ValueError(f"{size} bytes are too many")
+    link.sendall(b"S")
+    path, check = f"{HOME}/extras.tar", hashlib.sha256()
+    try:
+        with open(path, "wb") as f:
+            receive(link, size, lambda piece: (check.update(piece), f.write(piece)))
+        if check.digest() != digest:
+            raise ValueError("the files arrived damaged")
+        if os.path.exists(mark):
+            os.unlink(mark)
+        unpack(path)
+        with open(mark, "w") as f:
+            f.write(digest.hex() + "\n")
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+    link.sendall(b"K")
+    return f"{size >> 20} MiB arrived"
+
+
+def main():
+    server = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if LINK:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, LINK.encode())
+    server.bind(("::", PORT))
+    server.listen(1)
+    for _ in range(5):
+        link, _ = server.accept()
+        try:
+            with link:
+                link.settimeout(60)
+                log(serve(link))
+            ready()
+            return
+        except (OSError, ValueError, struct.error, tarfile.TarError) as e:
+            log(f"failed: {e}")
+            time.sleep(1)
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

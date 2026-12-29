@@ -2,7 +2,7 @@
 
 An experimental port of Valve's Steam Frame SteamOS to the Quest 3 (`eureka`). The kernel and startup system are loaded with `fastboot boot`, and SteamOS's disk stays on the PC and reaches the headset over the USB cable. Nothing is flashed.
 
-> **Status, 2026-12-29: the SteamOS desktop works in the headset.** Steam shows in both the lenses and the PC window, drawn by the headset's GPU at about 60 pictures a second, and Wi-Fi connects. It is a flat desktop: SteamVR, head and controller tracking and sound are not ported yet. The battery does not charge over USB while SteamOS runs.
+> **Status, 2026-12-29: the SteamOS desktop works in the headset.** Steam shows in both the lenses and the PC window, drawn by the headset's GPU, and Wi-Fi connects. Charging, sound through the speakers and head rotation are new and pass their tests on a PC, but have not run on a headset yet. SteamVR, position tracking, controllers and cameras are not ported.
 
 ## What it does to the headset
 
@@ -25,10 +25,10 @@ One exception the scripts cannot control: the Quest 3S port's notes say that hea
 | Run | What happens |
 | --- | --- |
 | `1-probe.bat` | Reads the firmware version, panel and drivers. Changes nothing |
-| `2-get-firmware.bat` | Copies the GPU, Wi-Fi and Bluetooth firmware from your own headset (Quest OS has to be running) |
+| `2-get-firmware.bat` | Copies the GPU, Wi-Fi and Bluetooth firmware, and the files for charging and sound, from your own headset (Quest OS has to be running) |
 | `3-boot-test.bat` | Starts a small test system from RAM. Saves a report in `logs` and shows an alignment screen: set the picture with the volume and power buttons. SteamOS uses those values too |
 | `4-get-steamos.bat` | Downloads SteamOS 0.5.12 from Valve's servers and checks it against Valve's checksum |
-| `5-boot-steamos.bat` | Starts SteamOS from RAM. Keep the window open: the disk is on the PC |
+| `5-boot-steamos.bat` | Starts SteamOS from RAM. Keep the window open: the disk is on the PC. `5-boot-steamos.bat --basic` leaves out charging, sound and head tracking |
 | `6-window.bat` | Shows SteamOS's desktop in a window on the PC, with mouse and keyboard. Use it to join Wi-Fi |
 
 Do step 3 before step 4: if the test system does not work, SteamOS will not either.
@@ -45,10 +45,18 @@ The LED in the test: blue means the kernel started, green means USB is up, red m
 | GPU | Works for Steam: Vulkan on Turnip (Adreno 740v3). The lens correction uses it too, about 6.5 ms a frame |
 | SteamOS desktop and Steam | Start. Steam's sign-in screen appears; nobody has signed in yet |
 | Wi-Fi, Bluetooth | Wi-Fi connects and reaches the internet. Bluetooth starts; nothing paired with it yet |
-| Sound, cameras | Left out for now |
-| SteamVR, head and controller tracking | Not ported. SteamVR is switched off |
+| Charging | Not tested yet. The audio processor (ADSP) runs the charger; SteamOS asks for 900 mA on USB 3 and 500 mA on USB 2 |
+| Speakers | Not tested yet. Same amplifiers and method as on the Quest 3S, at most 10 % loud because nothing measures the speakers' heat. Headphone socket and microphones: not ported |
+| Head rotation | Not tested yet. Keeps the desktop in place when the head turns, see below. No position: leaning does nothing |
+| SteamVR, controllers, cameras | Not ported. SteamVR is switched off |
 
 SteamOS restarts the headset into Quest OS after 60 minutes, when the cable is unplugged, or when the PC stops answering.
+
+### Head tracking
+
+Press Ctrl+Alt+K once in the PC window and follow the text in the headset: look straight ahead, down, and ahead again. This measures how the motion sensor sits in the headset and is kept in `/var/lib/q3s/imu-mount`. After that the desktop stays in place when you turn your head. Ctrl+Alt+C puts it in front of you again.
+
+The kernel refuses every firmware update of the motion chip, the cameras' FPGA and the controllers (`q3s-no-mcu-flashing.patch` of the 3S port).
 
 ### Lens correction
 
@@ -62,9 +70,11 @@ up=0.0
 inward=0.003
 tilt=21
 flip=1
+predict=0.02
+track=1
 ```
 
-`inward` is how far each picture sits toward the nose, in metres; `tilt` is the panels' mounting angle. Without these two, the values saved by step 3 are used. `flip=0` turns the picture by 180 degrees, if it is upside down.
+`inward` is how far each picture sits toward the nose, in metres; `tilt` is the panels' mounting angle. Without these two, the values saved by step 3 are used. `predict` is how many seconds ahead the head's movement is guessed, `track=0` switches head tracking off. `flip=0` turns the picture by 180 degrees, if it is upside down.
 
 ## Building
 
