@@ -1,0 +1,693 @@
+diff --git a/image/src/init/init b/image/src/init/init
+index c129045..d93a74f 100644
+--- a/image/src/init/init
++++ b/image/src/init/init
+@@ -2278,7 +2278,7 @@ Q2VIS_EOF
+ # file, and q2blit -G copies those rows into the panel framebuffer.  Same lens math as q2blit -v (bilinear instead of
+ # nearest).  Writes --ready FILE after a self-test passes; exits non-zero on any failure (q2display then uses the CPU warp).
+ #   q2gpuwarp [--xwd F] [--shm F] [--ready F] [-w 1832] [-h 1920] [-b 1060d0] [-s 95] [-t 240] [-d 0] [-f rgb|bgr] [--allow-sw]
+-import ctypes as C, glob, mmap, os, struct, sys, threading, time
++import ctypes as C, glob, math, mmap, os, struct, sys, threading, time
+ 
+ A = sys.argv[1:]
+ def opt(name, default):
+@@ -2292,6 +2292,19 @@ MON, TMAX, DCTR = int(opt('-s', '95')) / 100.0, int(opt('-t', '240')) / 100.0, f
+ SWAP = opt('-f', 'rgb') == 'bgr'
+ ALLOW_SW = '--allow-sw' in A
+ PW, PH, PPITCH, EW, EH = 1920, 3664, 7680, 1832, 1920
++QUEST3 = os.path.exists('/opt/q3s/quest3')
++if QUEST3: PW, PH, PPITCH, EW, EH = 4128, 2208, 16512, 2064, 2208
++def quest3_settings():
++    v = {'pitch': 2.085e-05, 'focal': 0.0299, 'k1': 0.45, 'k2': 0.5, 'up': 0.0, 'inward': None, 'tilt': None, 'flip': 1.0}
++    try:
++        for line in open('/var/lib/q2/quest3-lens'):
++            name, _, value = line.partition('=')
++            if name.strip() in v: v[name.strip()] = float(value)
++    except (OSError, ValueError) as e: log('quest3-lens: %s, defaults used where missing' % e)
++    given = dict(w.split('=', 1) for w in open('/proc/cmdline').read().split() if w.startswith('quest3_') and '=' in w)
++    if v['inward'] is None: v['inward'] = v['pitch'] * float(given.get('quest3_shift', 144))
++    if v['tilt'] is None: v['tilt'] = float(given.get('quest3_tilt', 21))
++    return v
+ 
+ def log(m):
+     try:
+@@ -2547,6 +2560,25 @@ vec3 srcmap(float cx, float cy, float eye) {
+   return vec3(sx, sy, 1.0);
+ }
+ '''
++if QUEST3:
++    if not EGLMODE: die('the Quest 3 needs the display service')
++    Q3L = quest3_settings()
++    COMMON = '''#version 120
++uniform vec2 srcsz;
++uniform float hh, aspect;
++const float EW = 2064.0, EH = 2208.0;
++vec3 srcmap(float cx, float cy, float eye) {
++  float x = ((cx + 0.5 - EW * 0.5) * %.9f - (eye < 0.5 ? %.9f : -%.9f)) / %.9f;
++  float y = ((cy + 0.5 - EH * 0.5) * %.9f + %.9f) / %.9f;
++  float tl = eye < 0.5 ? %.9f : %.9f, ct = cos(tl), st = sin(tl), xt = x * ct - y * st;
++  y = x * st + y * ct; x = xt;
++  float rsq = x * x + y * y, sc = 1.0 + rsq * (%.6f + rsq * %.6f);
++  float sx = (x * sc / hh * 0.5 + 0.5) * srcsz.x;
++  float sy = (y * sc / (hh / aspect) * 0.5 + 0.5) * srcsz.y;
++  if (rsq >= 1.0 || sx < 0.0 || sy < 0.0 || sx >= srcsz.x || sy >= srcsz.y) return vec3(0.0);
++  return vec3(sx, sy, 1.0);
++}
++''' % (Q3L['pitch'], Q3L['inward'], Q3L['inward'], Q3L['focal'], Q3L['pitch'], Q3L['up'], Q3L['focal'], math.radians(Q3L['tilt']), -math.radians(Q3L['tilt']), Q3L['k1'], Q3L['k2'])
+ LENSES = [63.0]   # mm apart
+ def lens_distance(raw, points):
+     """mm between the lenses of a Quest 3S, as Meta's libiad-utils.so has it: a straight line through three slider positions
+@@ -2573,7 +2605,7 @@ def slider():
+             time.sleep(1)
+     except (OSError, IndexError, ValueError, ZeroDivisionError) as e:
+         log('lens slider not used, picture for %.1f mm: %r' % (LENSES[0], e))
+-if os.path.isdir('/opt/q3s'):
++if os.path.isdir('/opt/q3s') and not QUEST3:
+     threading.Thread(target=slider, daemon=True).start()
+ WARP = COMMON + '''
+ uniform sampler2D src;
+@@ -2602,6 +2634,10 @@ void main() {   /* per panel row: bounding box of the source pixels it uses */
+ }
+ '''
+ VERT = '#version 120\nvoid main() { gl_Position = gl_Vertex; }\n'
++if QUEST3:
++    old = WARP[WARP.index('  float eye = row >= EW'):WARP.index('  vec3 c = m.z')]
++    turn = '  col = 2.0 * EW - 1.0 - col; row = EH - 1.0 - row;\n' if Q3L['flip'] else ''
++    WARP = WARP.replace(old, turn + '  float eye = col >= EW ? 1.0 : 0.0;\n  vec3 m = srcmap(col - eye * EW, row, eye);\n')
+ 
+ if os.path.isdir('/opt/q3s'):   # the pointer, on pictures that do not come from Xvfb (which draws its own)
+     WARP = WARP.replace('uniform float swaprb;', 'uniform float swaprb;\nuniform sampler2D cur;\nuniform vec4 curbox;').replace('  if (swaprb', '''  vec2 k = (m.xy + 0.5 - curbox.xy) / max(curbox.zw, 1.0);
+@@ -2637,22 +2673,26 @@ def draw():
+     glDrawArrays(5, 0, 4)
+ 
+ # 1) per-row source bounds (once)
+-t0 = time.time()
+-pb = program(BOUNDS)
+-tb = tex(4, PH, 0x8814, 0x1908, 0x1406, 0x2600)
+-fbo(tb); glViewport(0, 0, 4, PH); draw()
+-bnd = (C.c_float * (4 * 4 * PH))()
+-glPixelStorei(0x0D05, 4)
+-glReadPixels(0, 0, 4, PH, 0x1908, 0x1406, bnd)
+-e = glGetError()
+-if e:
+-    die('GL error 0x%x in the bounds pass' % e)
+ RB = []
+-for r in range(PH):
+-    k = r * 16
+-    x0, x1, y0, y1 = bnd[k], bnd[k + 1], bnd[k + 2], bnd[k + 3]
+-    RB.append((int(x0) - 2, int(x1) + 2, int(y0) - 2, int(y1) + 2) if x1 >= 0 else (1 << 30, -1, 1 << 30, -1))
+-log('row bounds computed in %.2f s (row 916: %s)' % (time.time() - t0, RB[916]))
++def row_bounds():
++  global RB
++  t0 = time.time()
++  pb = program(BOUNDS)
++  tb = tex(4, PH, 0x8814, 0x1908, 0x1406, 0x2600)
++  fbo(tb); glViewport(0, 0, 4, PH); draw()
++  bnd = (C.c_float * (4 * 4 * PH))()
++  glPixelStorei(0x0D05, 4)
++  glReadPixels(0, 0, 4, PH, 0x1908, 0x1406, bnd)
++  e = glGetError()
++  if e:
++      die('GL error 0x%x in the bounds pass' % e)
++  for r in range(PH):
++      k = r * 16
++      x0, x1, y0, y1 = bnd[k], bnd[k + 1], bnd[k + 2], bnd[k + 3]
++      RB.append((int(x0) - 2, int(x1) + 2, int(y0) - 2, int(y1) + 2) if x1 >= 0 else (1 << 30, -1, 1 << 30, -1))
++  log('row bounds computed in %.2f s (row 916: %s)' % (time.time() - t0, RB[916]))
++
++if not QUEST3: row_bounds()
+ 
+ # 2) warp program, source texture, panel framebuffer
+ pw = program(WARP)
+@@ -2753,8 +2793,11 @@ for attempt in range(3):
+     if e:
+         die('GL error 0x%x in the first frame' % e)
+     tfull = time.time() - t0
+-    bad = [(r, c, hex(px(r, c))) for r, c in ((0, 0), (EW, 0), (EW - 1, PW - 1), (PH - 1, PW - 1)) if px(r, c) != bgv]
+-    centre = px(EW - 1 - CW // 2, CH // 2)
++    bad = [(r, c, hex(px(r, c))) for r, c in (((0, 0), (0, PW - 1), (PH - 1, 0), (PH - 1, PW - 1)) if QUEST3 else ((0, 0), (EW, 0), (EW - 1, PW - 1), (PH - 1, PW - 1))) if px(r, c) != bgv]
++    if QUEST3:
++        at = int(EW / 2 + Q3L['inward'] / Q3L['pitch']); down = int(EH / 2 - Q3L['up'] / Q3L['pitch'])
++        centre = px(EH - 1 - down, 2 * EW - 1 - at) if Q3L['flip'] else px(down, at)
++    else: centre = px(EW - 1 - CW // 2, CH // 2)
+     srcpx, diff = min(((v, max(abs(((cvt(v) >> s) & 255) - ((centre >> s) & 255)) for s in (0, 8, 16))) for v in srcs), key=lambda x: x[1])
+     log('self-test %d: first full frame %.0f ms, border %s, centre %08x vs source %08x' %
+         (attempt + 1, tfull * 1000, 'ok' if not bad else 'WRONG %s' % bad, centre, cvt(srcpx)))
+@@ -5877,7 +5920,9 @@ def serve(fd, info):
+     def fail(why):
+         P('kmsd: NOT taking over: %s' % why); save()
+         open('/run/q2kms.failed', 'w').write(why + '\n'); sys.exit(2)
+-    con = next((c for c in info['cons'] if c['conn'] == 1 and any((m['hdisplay'], m['vdisplay']) == (1920, 3664) for m in c['modes'])), None)   # the 3S lists a virtual one first
++    quest3 = os.path.exists('/opt/q3s/quest3')
++    W, H = (4128, 2208) if quest3 else (1920, 3664)
++    con = next((c for c in info['cons'] if c['conn'] == 1 and any((m['hdisplay'], m['vdisplay']) == (W, H) for m in c['modes'])), None)   # the 3S lists a virtual one first
+     crtc = info['crtcs'][0] if info['crtcs'] else 0
+     if not con: fail('no connected display (crtc %d)' % crtc)
+     q3s = os.path.exists('/etc/q3s')   # another display engine: its registers are not read, the mode is set by us
+@@ -5885,13 +5930,13 @@ def serve(fd, info):
+     if modeset:
+         # kexec: nothing handed the lit panel over (no cont-splash), so the CRTC is off - switch it on ourselves
+         # with the panel's own 90 Hz mode (DSI-1 lists 120/90/72/60; never anything else)
+-        pick = next((i for i, x in enumerate(con['modes']) if (x['hdisplay'], x['vdisplay'], x['vrefresh']) == (1920, 3664, 90)), None)
+-        if pick is None: fail('no active display and no 1920x3664 90 Hz mode to set (crtc %d)' % crtc)
++        pick = next((i for i, x in enumerate(con['modes']) if (x['hdisplay'], x['vdisplay'], x['vrefresh']) == (W, H, 90)), None)
++        if pick is None: fail('no active display and no %dx%d 90 Hz mode to set (crtc %d)' % (W, H, crtc))
+         mraw, m = con['modes_raw'][pick * 68:pick * 68 + 68], con['modes'][pick]
+         P('kmsd: kexec: crtc %d is off - will mode set %s ourselves' % (crtc, m['name']))
+     else:
+         mraw, m = info['crtcmode'][crtc]
+-    if (m['hdisplay'], m['vdisplay']) != (1920, 3664): fail('unexpected mode %dx%d' % (m['hdisplay'], m['vdisplay']))
++    if (m['hdisplay'], m['vdisplay']) != (W, H): fail('unexpected mode %dx%d' % (m['hdisplay'], m['vdisplay']))
+     try:
+         en, ht, vt = (1, 432, 4916) if modeset else intf_timing()
+     except Exception as e:
+@@ -5938,10 +5983,9 @@ def serve(fd, info):
+         while not os.path.exists('/run/q2kms.go'):
+             if os.path.exists('/run/q2kms.giveup'): fail('the desktop stopped waiting')
+             time.sleep(0.05)
+-    W, H = 1920, 3664
+     b = ioctl(fd, IOWR(0xB2, 32), struct.pack('<IIIIIIQ', H, W, 32, 0, 0, 0, 0))
+     handle, pitch, size = struct.unpack_from('<IIQ', b, 16)
+-    if pitch != 7680 or size < pitch * H: fail('unexpected buffer pitch %d size %d' % (pitch, size))
++    if pitch != W * 4 or size < pitch * H: fail('unexpected buffer pitch %d size %d' % (pitch, size))
+     off = struct.unpack_from('<Q', ioctl(fd, IOWR(0xB3, 16), struct.pack('<IIQ', handle, 0, 0)), 8)[0]
+     mm = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=off)
+     try:   # start with the desktop frame the GPU warp left, else black
+@@ -6011,22 +6055,25 @@ def serve(fd, info):
+     if q3s:
+         ids = sorted(p['id'] for p in info['planes'] if p['poss'] & (1 << info['crtcs'].index(crtc)) and 'SRC_X' in p['props'])
+         pairs = [(a, b) for a in ids for b in ids if a < b][:40]
+-    for l, r in pairs:
+-        if l not in pls or r not in pls: continue
+-        req = {}
+-        for pid, x in ((l, 0), (r, W // 2)):
++        if quest3:
++            import itertools
++            pairs = list(itertools.islice(itertools.combinations(ids, 4), 250)) + pairs
++    for pair_ in pairs:
++        if any(p_ not in pls for p_ in pair_): continue
++        req = {}; part = W // len(pair_)
++        for pid, x in ((p_, n_ * part) for n_, p_ in enumerate(pair_)):
+             pp = pls[pid]['props']
+             req[pid] = [(pp['FB_ID'][0], load[1] if load else fb), (pp['CRTC_ID'][0], crtc), (pp['SRC_X'][0], x << 16), (pp['SRC_Y'][0], 0),
+-                        (pp['SRC_W'][0], (W // 2) << 16), (pp['SRC_H'][0], H << 16), (pp['CRTC_X'][0], x), (pp['CRTC_Y'][0], 0),
+-                        (pp['CRTC_W'][0], W // 2), (pp['CRTC_H'][0], H)]
++                        (pp['SRC_W'][0], part << 16), (pp['SRC_H'][0], H << 16), (pp['CRTC_X'][0], x), (pp['CRTC_Y'][0], 0),
++                        (pp['CRTC_W'][0], part), (pp['CRTC_H'][0], H)]
+             if 'zpos' in pp: req[pid].append((pp['zpos'][0], 0))
+         try:
+             if q3s: req.update(switch_on)
+             atomic(fd, req, 0x0100 | (0x0400 if q3s else 0)); atomic(fd, req, 0x0400 if q3s else 0)
+-            P('kmsd: two planes (%d left, %d right)' % (l, r)); split = (l, r); break
++            P('kmsd: %d planes (left to right: %s)' % (len(pair_), ' '.join(map(str, pair_)))); split = tuple(pair_); break
+         except OSError as e:
+-            P('kmsd: planes %d+%d: %s' % (l, r, e))
+-    if q3s and not split: subprocess.run(['pkill', '-9', '-x', 'q2logo'], capture_output=True); os.unlink('/run/q2kms.taken'); fail('no two planes take the mode %s' % m['name'])
++            P('kmsd: planes %s: %s' % ('+'.join(map(str, pair_)), e))
++    if q3s and not split: subprocess.run(['pkill', '-9', '-x', 'q2logo'], capture_output=True); os.unlink('/run/q2kms.taken'); fail('no planes take the mode %s' % m['name'])
+     try:
+         if q3s: raise OSError('not read on a Quest 3S')
+         en, ht, vt = intf_timing()
+@@ -6057,7 +6104,7 @@ def serve(fd, info):
+     open('/run/q2kms.ready', 'w').write('-K %s\n' % sp)
+     P('kmsd: ready - q2blit -K %s draws into the scanout buffer (%s)' % (sp, 'split' if split else 'one plane')); save()
+     try:
+-        open('/dev/kmsg', 'w').write('q2-kms: display driver owns the panel now (KMS scanout, bootloader timing kept, %s)\n' % ('two planes' if split else 'one plane'))
++        open('/dev/kmsg', 'w').write('q2-kms: display driver owns the panel now (KMS scanout, bootloader timing kept, %s)\n' % ('%d planes' % len(split) if split else 'one plane'))
+     except Exception:
+         pass
+     # desk-160: zero-copy VR.  The VR display layer (inside vrcompositor) gets VRN extra scanout buffers as dma-bufs,
+@@ -6074,12 +6121,12 @@ def serve(fd, info):
+     # free for the GPU).  The compositor then draws its final (lens-distorted) image with fewer pixels - that pass was
+     # 7 million pixels per frame.  Which planes can scale is tested here (TEST_ONLY commits: nothing is changed).
+     def pair_req(pair, fbid, sw, sh):
+-        l, r = pair; d = {}
+-        for pid, sx, dx in ((l, 0, 0), (r, sw // 2, W // 2)):
++        d = {}; sp_, dp_ = sw // len(pair), W // len(pair)
++        for pid, sx, dx in ((p_, n_ * sp_, n_ * dp_) for n_, p_ in enumerate(pair)):
+             pp = pls[pid]['props']
+             d[pid] = [(pp['FB_ID'][0], fbid), (pp['CRTC_ID'][0], crtc), (pp['SRC_X'][0], sx << 16), (pp['SRC_Y'][0], 0),
+-                      (pp['SRC_W'][0], (sw // 2) << 16), (pp['SRC_H'][0], sh << 16), (pp['CRTC_X'][0], dx), (pp['CRTC_Y'][0], 0),
+-                      (pp['CRTC_W'][0], W // 2), (pp['CRTC_H'][0], H)]
++                      (pp['SRC_W'][0], sp_ << 16), (pp['SRC_H'][0], sh << 16), (pp['CRTC_X'][0], dx), (pp['CRTC_Y'][0], 0),
++                      (pp['CRTC_W'][0], dp_), (pp['CRTC_H'][0], H)]
+             if 'zpos' in pp: d[pid].append((pp['zpos'][0], 0))
+         return d
+     def off_req(pair, keep=()):
+@@ -6091,19 +6138,20 @@ def serve(fd, info):
+     scale_pair = None
+     if split:
+         try:
+-            th, tp, ts, tfb = mkfb(1440, 2748)
++            tw_, th_ = W * 3 // 4, H * 3 // 4
++            th, tp, ts, tfb = mkfb(tw_, th_)
+             need = ('FB_ID', 'CRTC_ID', 'SRC_X', 'SRC_Y', 'SRC_W', 'SRC_H', 'CRTC_X', 'CRTC_Y', 'CRTC_W', 'CRTC_H')
+             ids = sorted(p['id'] for p in info['planes'] if p['poss'] & 1 and all(k in p['props'] for k in need))
+-            cands = [split] + [(a, b) for a in ids for b in ids if a < b and (a, b) != split]
++            cands = [split] + ([] if len(split) > 2 else [(a, b) for a in ids for b in ids if a < b and (a, b) != split])
+             for pr in cands[:40]:
+-                req = pair_req(pr, tfb, 1440, 2748); req.update(off_req(split, keep=pr))
++                req = pair_req(pr, tfb, tw_, th_); req.update(off_req(split, keep=pr))
+                 try:
+                     atomic(fd, req, 0x0100 | 0x0400 * 0)   # TEST_ONLY
+                     scale_pair = pr; break
+                 except OSError:
+                     pass
+-            P('kmsd: hardware scaling for VR: %s' % ('planes %d+%d' % scale_pair if scale_pair else 'not available (full-size VR buffers only)'))
+-            if scale_pair: open('/run/q2kms.scale', 'w').write('ok %d %d\n' % scale_pair)
++            P('kmsd: hardware scaling for VR: %s' % ('planes ' + '+'.join(map(str, scale_pair)) if scale_pair else 'not available (full-size VR buffers only)'))
++            if scale_pair: open('/run/q2kms.scale', 'w').write('ok %s\n' % ' '.join(map(str, scale_pair)))
+             drop_fbs([[th, tfb, -1]])   # was only tested with, never shown (16 MB)
+         except OSError as e:
+             P('kmsd: scaling test: %s' % e)
+@@ -6172,8 +6220,7 @@ def serve(fd, info):
+             req = pair_req(vr['pair'], vr['fbs'][k], vr['w'], vr['h'])
+             req.update(off_req(split, keep=vr['pair']))
+         else:
+-            l, r = vr['pair']
+-            req = {l: [(pls[l]['props']['FB_ID'][0], vr['fbs'][k])], r: [(pls[r]['props']['FB_ID'][0], vr['fbs'][k])]}
++            req = {p_: [(pls[p_]['props']['FB_ID'][0], vr['fbs'][k])] for p_ in vr['pair']}
+         atomic(fd, req, flags)
+         vr['first'] = False
+     def vr_end(why):
+@@ -6237,7 +6284,7 @@ def serve(fd, info):
+         if kind == 'desktop' and vcl and vr and vr.get('kind') == 'vr':
+             c.sendall(b'BUSY\n'); c.close(); return
+         if load and kind == 'vr': load_until = min(load_until, time.monotonic() + 20)   # its first picture ends the loading picture
+-        if not split or w < 64 or h < 64 or w > W or h > H or w % 4 or h % 2:
++        if not split or w < 64 or h < 64 or w > W or h > H or w % (2 * len(split)) or h % 2:
+             c.sendall(b'NOVR\n'); c.close(); P('kmsd: VR display %dx%d refused' % (w, h)); return
+         pair = split if (w, h) == (W, H) else scale_pair
+         if not pair:
+@@ -6256,7 +6303,7 @@ def serve(fd, info):
+         socket.send_fds(c, [('VRBUF %d %d %d %d %d\n' % (VRN, w, h, pitch_, size_)).encode()], [m[2] for m in made])
+         vcl = c; vr = dict(pair=pair, w=w, h=h, fbs=fbs_, first=True, kind=kind)
+         if kind == 'vr': desk_blit(True)
+-        P('kmsd: ' + kind + ' display connected: %dx%d on planes %d+%d%s (zero-copy page flips)' % (w, h, pair[0], pair[1], ', scaled up by the display engine' if (w, h) != (W, H) else '')); save()
++        P('kmsd: ' + kind + ' display connected: %dx%d on planes %s%s (zero-copy page flips)' % (w, h, '+'.join(map(str, pair)), ', scaled up by the display engine' if (w, h) != (W, H) else '')); save()
+     blanked = False   # q2sleep standby: planes disabled, CRTC/mode kept active (no DSI off/on, no timing change)
+     def blank_panel():
+         nonlocal blanked, pending, queued, onscreen, hz_req
+diff --git a/qscreen/qscreen.c b/qscreen/qscreen.c
+index f81fce2..da0d6d9 100644
+--- a/qscreen/qscreen.c
++++ b/qscreen/qscreen.c
+@@ -27,9 +27,11 @@
+ #include <signal.h>
+ #include <poll.h>
+ #include <time.h>
++#include <math.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
++#include <linux/input.h>
+ #include <drm/drm.h>
+ #include <drm/drm_mode.h>
+ #include <drm/drm_fourcc.h>
+@@ -43,6 +45,9 @@ static int swap_rb; /* 1 for XBGR/ABGR formats */
+ static int rot = 0, scale = 1, cols = 80, rows = 40, borders = 0, quit_at_eof = 0;
+ static const char *ppm_out;
+ static int kmsg_mode;
++static int shift, align_mode, set_tilt;
++static double tilt;
++static uint32_t *flat;
+ static int splash_mode;
+ static unsigned long long splash_addr = 0x9c000000ULL; /* cont_splash_region in the Quest 2 DT */
+ static size_t splash_size = 36700160;
+@@ -65,13 +70,20 @@ static inline uint32_t rgb(uint8_t r, uint8_t g, uint8_t b)
+ 
+ /* eye halves: eye 0 = top half of the (portrait) panel, eye 1 = bottom half */
+ static uint32_t EW, EH;
++static int beside;
++static void set_eyes(void)
++{
++	beside = W > H;
++	EW = beside ? W / 2 : W;
++	EH = beside ? H : H / 2;
++}
+ 
+ static inline void put_phys(int eye, int px, int py, uint32_t c)
+ {
+ 	if (px < 0 || py < 0 || (uint32_t)px >= EW || (uint32_t)py >= EH) return;
+-	uint32_t y = (uint32_t)py + (eye ? EH : 0);
+-	if (y >= H) return;
+-	*(uint32_t *)(fb + (size_t)y * pitch + (size_t)px * 4) = 0xff000000u | c;
++	uint32_t x = (uint32_t)px + (eye && beside ? EW : 0), y = (uint32_t)py + (eye && !beside ? EH : 0);
++	if (x >= W || y >= H) return;
++	*(uint32_t *)(fb + (size_t)y * pitch + (size_t)x * 4) = 0xff000000u | c;
+ }
+ 
+ /* logical (rotated) canvas of one eye: size depends on rotation */
+@@ -83,6 +95,10 @@ static inline void canvas_size(int *cw, int *ch)
+ static inline void put_logical(int eye, int lx, int ly, uint32_t c)
+ {
+ 	int px, py;
++	if (flat) {
++		if (lx >= 0 && ly >= 0 && lx < (int)EW && ly < (int)EH) flat[(size_t)ly * EW + lx] = c;
++		return;
++	}
+ 	switch (rot) {
+ 	case 90:  px = (int)EW - 1 - ly; py = lx; break;
+ 	case 180: px = (int)EW - 1 - lx; py = (int)EH - 1 - ly; break;
+@@ -195,6 +211,60 @@ static void feeds(const char *s) { feed((const unsigned char *)s, strlen(s)); }
+ 
+ /* ------------------------------------------------------------- painting */
+ 
++static void align_text(void)
++{
++	char line[160];
++	grid_clear();
++	feeds("QUEST 3 LENS ALIGNMENT\n\n");
++	feeds("Volume buttons change the line marked >. A short press\n");
++	feeds("of the power button switches between the two lines.\n\n");
++	snprintf(line, sizeof line, "%c Shift: %d   (until both eyes see one picture)\n%c Tilt:  %.1f  (until the text is level)\n\n", set_tilt ? ' ' : '>', shift, set_tilt ? '>' : ' ', tilt);
++	feeds(line);
++	feeds("Then press Enter on the PC.\n");
++}
++
++static void save_shift(void)
++{
++	FILE *f = fopen("/tmp/eyeshift.txt", "w");
++	if (!f) return;
++	fprintf(f, "%d %.1f\n", shift, tilt);
++	fclose(f);
++}
++
++static void draw_marks(int eye, int cx, int cy)
++{
++	uint32_t c = rgb(0, 200, 255);
++	fill_logical(eye, cx - 300, cy + 330, 601, 3, c);
++	fill_logical(eye, cx - 1, cy + 230, 3, 201, c);
++	fill_logical(eye, cx - 300, cy + 230, 3, 201, c);
++	fill_logical(eye, cx + 298, cy + 230, 3, 201, c);
++}
++
++static uint32_t blend(uint32_t a, uint32_t b, uint32_t f)
++{
++	uint32_t rb = ((a & 0xff00ff) * (256 - f) + (b & 0xff00ff) * f) >> 8 & 0xff00ff;
++	return rb | (((a & 0x00ff00) * (256 - f) + (b & 0x00ff00) * f) >> 8 & 0x00ff00);
++}
++
++static void turn(int eye, int left, int move, uint32_t *picture)
++{
++	double angle = (left ? tilt : -tilt) * 3.14159265358979 / 180;
++	int c = lround(cos(angle) * 65536), s = lround(sin(angle) * 65536);
++	int cx = (int)EW / 2 + move, cy = (int)EH / 2;
++	for (int y = 0; y < (int)EH; y++)
++		for (int x = 0; x < (int)EW; x++) {
++			int64_t dx = x - cx, dy = y - cy;
++			int64_t u = dx * c - dy * s + ((int64_t)EW << 15), v = dx * s + dy * c + ((int64_t)EH << 15);
++			int iu = u >> 16, iv = v >> 16;
++			uint32_t p = 0;
++			if (iu >= 0 && iv >= 0 && iu + 1 < (int)EW && iv + 1 < (int)EH) {
++				uint32_t *at = picture + (size_t)iv * EW + iu, fu = u >> 8 & 255, fv = v >> 8 & 255;
++				if (at[0] | at[1] | at[EW] | at[EW + 1]) p = blend(blend(at[0], at[1], fu), blend(at[EW], at[EW + 1], fu), fv);
++			}
++			put_logical(eye, x, y, p);
++		}
++}
++
+ static void paint(void)
+ {
+ 	int cw, ch;
+@@ -206,18 +276,27 @@ static void paint(void)
+ 	uint32_t white = rgb(255, 255, 255), black = rgb(0, 0, 0);
+ 
+ 	for (int eye = 0; eye < 2; eye++) {
++		int left = rot == 180 ? eye == 1 : eye == 0, move = beside ? (left ? shift : -shift) : 0;
++		int real_move = move;
++		uint32_t *picture = tilt && beside && rot == 180 ? calloc((size_t)EW * EH, 4) : NULL;
++		if (picture) { flat = picture; move = 0; }
+ 		/* clear the whole eye half */
+-		for (uint32_t y = 0; y < EH; y++) {
+-			uint32_t *row = (uint32_t *)(fb + (size_t)(y + (eye ? EH : 0)) * pitch);
++		if (!picture) for (uint32_t y = 0; y < EH; y++) {
++			uint32_t *row = (uint32_t *)(fb + (size_t)(y + (eye && !beside ? EH : 0)) * pitch) + (eye && beside ? EW : 0);
+ 			for (uint32_t x = 0; x < EW; x++) row[x] = 0xff000000u | black;
+ 		}
+ 		for (int r = 0; r < rows; r++)
+ 			for (int c = 0; c < cols; c++) {
+ 				char g = grid[(size_t)r * cols + c];
+ 				if (g != ' ')
+-					draw_glyph(eye, ox + c * QF_W * scale, oy + r * QF_H * scale,
++					draw_glyph(eye, ox + move + c * QF_W * scale, oy + r * QF_H * scale,
+ 						   (unsigned char)g, scale, white, 0, 0);
+ 			}
++		if (align_mode) {
++			draw_marks(eye, cw / 2 + move, ch / 2);
++			draw_text(eye, cw / 2 + move - 5 * QF_W * 2, ch / 2 + 460, left ? "LEFT  EYE" : "RIGHT EYE", 2, rgb(255, 255, 0));
++		}
++		if (picture) { flat = NULL; turn(eye, left, real_move, picture); free(picture); }
+ 		if (borders) {
+ 			/* bands are drawn in PHYSICAL panel coordinates, so they show the real orientation */
+ 			int inset = 100, band = 30;
+@@ -287,21 +366,21 @@ static int set_split(uint32_t conn, uint32_t crtc, uint32_t crtc_bit, uint32_t f
+ {
+ 	struct drm_set_client_cap cap = { DRM_CLIENT_CAP_ATOMIC, 1 };
+ 	struct drm_mode_create_blob blob = { .data = (uintptr_t)mode, .length = sizeof *mode };
+-	uint32_t pl[64], objs[4] = { conn, crtc }, cnt[4] = { 1, 2, 11, 11 }, ids[25], n = 0, np = 2;
+-	uint64_t vals[25];
++	uint32_t parts = beside ? 4 : 2, pl[64], objs[6] = { conn, crtc }, cnt[6] = { 1, 2, 11, 11, 11, 11 }, ids[47], n = 0, np = 2;
++	uint64_t vals[47];
+ 	struct drm_mode_get_plane_res pr = { .plane_id_ptr = (uintptr_t)pl, .count_planes = 64 };
+ 	if (xioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap) < 0 || xioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr) < 0 ||
+ 	    xioctl(fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob) < 0) return -1;
+-	for (uint32_t i = 0; i < pr.count_planes && i < 64 && np < 4; i++) {
++	for (uint32_t i = 0; i < pr.count_planes && i < 64 && np < 2 + parts; i++) {
+ 		struct drm_mode_get_plane g = { .plane_id = pl[i] };
+ 		if (!xioctl(fd, DRM_IOCTL_MODE_GETPLANE, &g) && (g.possible_crtcs & crtc_bit)) objs[np++] = pl[i];
+ 	}
+-	if (np < 4) { errno = ENODEV; return -1; }
++	if (np < 2 + parts) { errno = ENODEV; return -1; }
+ #define P(obj, type, name, val) (ids[n] = prop_id(obj, DRM_MODE_OBJECT_##type, name), vals[n++] = (val))
+ 	P(conn, CONNECTOR, "CRTC_ID", crtc);
+ 	P(crtc, CRTC, "MODE_ID", blob.blob_id); P(crtc, CRTC, "ACTIVE", 1);
+-	for (int i = 0; i < 2; i++) {
+-		uint32_t o = objs[2 + i], w = W / 2, x = i * w;
++	for (uint32_t i = 0; i < parts; i++) {
++		uint32_t o = objs[2 + i], w = W / parts, x = i * w;
+ 		P(o, PLANE, "FB_ID", fb_id); P(o, PLANE, "CRTC_ID", crtc); P(o, PLANE, "zpos", 0);
+ 		P(o, PLANE, "SRC_X", (uint64_t)x << 16); P(o, PLANE, "SRC_Y", 0);
+ 		P(o, PLANE, "SRC_W", (uint64_t)w << 16); P(o, PLANE, "SRC_H", (uint64_t)H << 16);
+@@ -309,10 +388,10 @@ static int set_split(uint32_t conn, uint32_t crtc, uint32_t crtc_bit, uint32_t f
+ 	}
+ #undef P
+ 	for (uint32_t i = 0; i < n; i++) if (!ids[i]) { errno = ENOENT; return -1; }
+-	struct drm_mode_atomic at = { .flags = DRM_MODE_ATOMIC_ALLOW_MODESET, .count_objs = 4, .objs_ptr = (uintptr_t)objs,
++	struct drm_mode_atomic at = { .flags = DRM_MODE_ATOMIC_ALLOW_MODESET, .count_objs = 2 + parts, .objs_ptr = (uintptr_t)objs,
+ 		.count_props_ptr = (uintptr_t)cnt, .props_ptr = (uintptr_t)ids, .prop_values_ptr = (uintptr_t)vals };
+ 	if (xioctl(fd, DRM_IOCTL_MODE_ATOMIC, &at) < 0) return -1;
+-	fprintf(stderr, "qscreen: planes %u (left half) and %u (right half)\n", objs[2], objs[3]);
++	for (uint32_t i = 0; i < parts; i++) fprintf(stderr, "qscreen: plane %u from x %u\n", objs[2 + i], i * W / parts);
+ 	return 0;
+ }
+ #endif
+@@ -333,7 +412,7 @@ int main(int argc, char **argv)
+ 	const char *fmt_want = NULL;
+ 	int opt;
+ 	extern char *optarg;
+-	while ((opt = getopt(argc, argv, "d:m:r:s:f:c:n:o:Sa:z:p:g:M:lbtqkh")) != -1) {
++	while ((opt = getopt(argc, argv, "d:m:r:s:f:c:n:o:Sa:z:p:g:M:lbtqkhe:AT:")) != -1) {
+ 		switch (opt) {
+ 		case 'd': dev = optarg; break;
+ 		case 'm': mode_idx = atoi(optarg); break;
+@@ -348,6 +427,9 @@ int main(int argc, char **argv)
+ 		case 't': test = 1; borders = 1; break;
+ 		case 'q': quit_at_eof = 1; break;
+ 		case 'k': kmsg_mode = 1; break;
++		case 'e': shift = atoi(optarg); break;
++		case 'A': align_mode = 1; break;
++		case 'T': tilt = atof(optarg); break;
+ 		case 'S': splash_mode = 1; break;
+ 		case 'a': splash_addr = strtoull(optarg, NULL, 0); break;
+ 		case 'z': splash_size = strtoul(optarg, NULL, 0); break;
+@@ -366,7 +448,7 @@ int main(int argc, char **argv)
+ 
+ #ifdef QS_FAKE
+ 	(void)dev; (void)list_only; (void)mode_idx; (void)fmt_want;
+-	W = 1920; H = 3664; pitch = W * 4; EW = W; EH = H / 2;
++	W = gw ? gw : 1920; H = gh ? gh : 3664; pitch = W * 4; set_eyes();
+ 	fb = calloc(1, (size_t)pitch * H);
+ #else
+ 	if (splash_mode) {
+@@ -384,7 +466,7 @@ int main(int argc, char **argv)
+ 		if (fmt_want)
+ 			for (size_t i = 0; i < sizeof fmts / sizeof fmts[0]; i++)
+ 				if (!strcmp(fmt_want, fmts[i].name)) swap_rb = fmts[i].swap;
+-		EW = W; EH = H / 2;
++		set_eyes();
+ 		goto have_fb;
+ 	}
+ 	fd = open(dev, O_RDWR | O_CLOEXEC);
+@@ -458,7 +540,7 @@ int main(int argc, char **argv)
+ 	fb = mmap(NULL, cd.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, md.offset);
+ 	if (fb == MAP_FAILED) { perror("mmap dumb"); return 1; }
+ 	fprintf(stderr, "qscreen: dumb buffer handle %u pitch %u size %llu\n", cd.handle, cd.pitch, (unsigned long long)cd.size);
+-	EW = W; EH = H / 2;
++	set_eyes();
+ #endif
+ 
+ #ifndef QS_FAKE
+@@ -467,6 +549,7 @@ have_fb:
+ 	grid = malloc((size_t)rows * cols);
+ 	if (!grid) return 1;
+ 	grid_clear();
++	if (align_mode) { align_text(); save_shift(); }
+ 	if (test) {
+ 		char line[128];
+ 		feeds("QUEST DISPLAY TEST CARD\n");
+@@ -502,7 +585,7 @@ have_fb:
+ 		while (crtcs[crtc_idx] != crtc_id) crtc_idx++;
+ 		int bad = set_split(conn_id, crtc_id, 1u << crtc_idx, f2.fb_id, &sc.mode) < 0;
+ 		if (bad) {
+-			fprintf(stderr, "qscreen: two planes: %s, trying one\n", strerror(errno));
++			fprintf(stderr, "qscreen: split planes: %s, trying one\n", strerror(errno));
+ 			bad = xioctl(fd, DRM_IOCTL_MODE_SETCRTC, &sc) < 0;
+ 		}
+ 		if (bad && errno == EINVAL) {
+@@ -523,7 +606,40 @@ have_fb:
+ 
+ 	/* main loop: read stdin (or /dev/kmsg with -k), repaint at most every 100 ms */
+ 	int infd = 0;
+-	int in_open = !isatty(0) && !test;
++	int in_open = !isatty(0) && !test && !align_mode;
++	if (align_mode && !quit_at_eof) {
++		struct pollfd keys[16];
++		int count = 0;
++		for (int i = 0; i < 16; i++) {
++			char path[32];
++			snprintf(path, sizeof path, "/tmp/event%d", i);
++			int k = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++			if (k >= 0) { keys[count].fd = k; keys[count++].events = POLLIN; }
++		}
++		fprintf(stderr, "qscreen: %d input devices\n", count);
++		paint();
++		for (int held = 0;;) {
++			struct input_event e;
++			int step = 0, again = 0;
++			if (poll(keys, count, held ? 120 : -1) == 0) step = held * 8;
++			for (int i = 0; i < count; i++) {
++				if (keys[i].revents & (POLLHUP | POLLERR)) keys[i].fd = -1;
++				while (keys[i].fd >= 0 && read(keys[i].fd, &e, sizeof e) == sizeof e) {
++					if (e.type == EV_KEY && e.code == KEY_POWER && e.value == 1) { set_tilt = !set_tilt; held = 0; again = 1; continue; }
++					if (e.type != EV_KEY || (e.code != KEY_VOLUMEUP && e.code != KEY_VOLUMEDOWN) || e.value > 1) continue;
++					held = e.value ? (e.code == KEY_VOLUMEUP ? 1 : -1) : 0;
++					step += held * 4;
++				}
++			}
++			if (!step && !again) continue;
++			if (set_tilt) tilt += step / 8.0; else shift += step;
++			if (tilt > 45) tilt = 45;
++			if (tilt < -45) tilt = -45;
++			if (shift > 500) shift = 500;
++			if (shift < -500) shift = -500;
++			align_text(); save_shift(); paint();
++		}
++	}
+ 	if (kmsg_mode) {
+ 		infd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+ 		if (infd < 0) { perror("/dev/kmsg"); return 1; }
+diff --git a/quest3s/init-ramtest b/quest3s/init-ramtest
+index 8a6927b..f49f914 100644
+--- a/quest3s/init-ramtest
++++ b/quest3s/init-ramtest
+@@ -15,12 +15,19 @@ exec </dev/null >/dev/kmsg 2>&1
+ L() { echo "q3s: $*"; }
+ led() { for c in red green blue; do echo $([ $c = "$1" ] && echo 60 || echo 0) > /sys/class/leds/$c/brightness; done 2>/dev/null; }
+ ( sleep 120; grep -q configured /sys/class/udc/*/state || { L "no PC after 2 minutes, restarting"; reboot -f; }
+-  sleep 780; [ -e /tmp/stay ] || { L "15 minutes over, restarting"; reboot -f; } ) & TIMER=$!
++  sleep ${CONSOLE_SECONDS:-780}; [ -e /tmp/stay ] || { L "15 minutes over, restarting"; reboot -f; } ) & TIMER=$!
+ 
+ echo 1 > /sys/class/firmware/timeout   # msm_drm asks for a panel file we do not have and would wait 60 s for it
+ # The list stock recovery uses. It is not in dependency order, so go round until a pass loads nothing new.
+ cd /lib/modules; left=$(cat modules.load.recovery); n=-1
+ [ -e /etc/q3s ] && left=$(grep -v ufs modules.load.recovery)
++if [ -e /etc/quest3 ]; then
++  [ -s modules.load.recovery ] || { L "no driver list from vendor_boot, using our own"; cp /etc/quest3-modules modules.load.recovery; }
++  left=$(grep -v ufs modules.load.recovery)
++  for m in dispcc0-anorak.ko tps65132-regulator.ko phy-msm-snps-hs.ko phy-msm-ssusb-qmp.ko dwc3-msm.ko pwm-tach-fan.ko msm_drm.ko; do
++    case " $(echo $left) " in *" $m "*) ;; *) left="$left $m" ;; esac
++  done
++fi
+ # insmod ignores driver options on the kernel command line, and the bootloader names the panel there: without it msm_drm
+ # sets up its default panel, not the one in this headset. The only other ones, qcom_dload_mode's, turn on crash dumps.
+ panel=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^msm_drm\.//p')
+@@ -46,10 +53,11 @@ G=/sys/kernel/config/usb_gadget/g1
+ mkdir -p $G/strings/0x409 $G/configs/c.1/strings/0x409 $G/functions/acm.usb0
+ echo 0x1d6b > $G/idVendor; echo 0x0104 > $G/idProduct; echo 0x0200 > $G/bcdUSB; echo 0x02 > $G/bDeviceClass
+ echo q3s-ramtest > $G/strings/0x409/serialnumber; echo "Quest 3S serial console" > $G/strings/0x409/product
++[ ! -e /etc/quest3 ] || { echo quest3-steamos > $G/strings/0x409/serialnumber; echo "Quest 3 SteamOS console" > $G/strings/0x409/product; }
+ echo ACM > $G/configs/c.1/strings/0x409/configuration
+ echo 500 > $G/configs/c.1/MaxPower   # the default of 2 mA keeps the charger at 100 mA: the battery ran down on the cable
+ ln -s $G/functions/acm.usb0 $G/configs/c.1/
+-if [ -e /etc/q3s ]; then   # a network link next to it; another product number, or Windows keeps the driver for the console alone
++if [ -e /etc/q3s ] || [ -e /etc/quest3 ]; then   # a network link next to it; another product number, or Windows keeps the driver for the console alone
+   N=$G/functions/ncm.usb0; mkdir $N; echo 02:51:33:53:00:01 > $N/dev_addr; echo 02:51:33:53:00:02 > $N/host_addr
+   echo 50 > $N/qmult   # 100 requests: with none left the kernel drops the timer that sends the last packets (patches/q3s-ncm-lost-timer.patch)
+   ln -s $N $G/configs/c.1/
+@@ -66,6 +74,15 @@ if [ -e /lib/firmware/a740v3_sqe.fw ]; then
+ fi
+ 
+ # What stock Quest OS hides from a non-root shell: /tmp/report.tgz (over serial: base64 /tmp/report.tgz)
++if [ -e /etc/quest3 ] && [ ! -e /etc/q3s ]; then
++  qscreen -l > /tmp/panel.txt 2>&1
++  for e in /sys/class/input/event*; do IFS=: read -r a b < $e/dev; mknod /tmp/${e##*/} c $a $b; done
++  qscreen -r 180 -s 1 -c 60 -n 12 -e $(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_shift=//p' | tail -n 1) -T $(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_tilt=//p' | tail -n 1) -A > /tmp/qscreen.log 2>&1 &
++  ip link set lo up; ip link set usb0 up
++  q3serve usb0 10808 /bin/q3report &
++  L "report ready on usb0 port 10808"
++  sleep 4
++fi
+ mkdir /tmp/report; cd /tmp/report
+ cp /sys/firmware/fdt fdt.dtb
+ for f in cmdline bootconfig modules interrupts iomem partitions; do cat /proc/$f > $f; done
+@@ -102,11 +119,11 @@ old_names() {
+ 
+ steamos() {
+   # Wi-Fi, sound, cameras, video, SyncBoss, when the image has their firmware (--add). q3s-sound.service starts the ADSP.
+-  if [ -e /lib/firmware/adsp.mdt ]; then
++  if [ -e /lib/firmware/adsp.mdt ] || { [ -e /etc/quest3 ] && [ -d /lib/firmware/qca6490 ]; }; then
+     for m in $(cat /lib/modules/modules.load.late); do insmod /lib/modules/$m || L "$m did not load"; done
+     mdev -s
+   fi
+-  [ -x /bin/qscreen ] && /bin/qscreen -r 270 -k > /tmp/qscreen.log 2>&1 &   # the log as text, until the desktop is ready (q3skms)
++  [ -x /bin/qscreen ] && /bin/qscreen $([ -e /etc/quest3 ] && echo -r 180 -e $(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_shift=//p' | tail -n 1) -T $(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_tilt=//p' | tail -n 1) || echo -r 270) -k > /tmp/qscreen.log 2>&1 &   # the log as text, until the desktop is ready (q3skms)
+   ip link set lo up; ip link set usb0 up
+   L "SteamOS: waiting for tools/q3s_serve.py on the PC"
+   min=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^q3s_minutes=//p')
+diff --git a/quest3s/steamos-root.sh b/quest3s/steamos-root.sh
+index 2e0c8d3..4517d2c 100644
+--- a/quest3s/steamos-root.sh
++++ b/quest3s/steamos-root.sh
+@@ -2,6 +2,7 @@
+ # right before it hands over to systemd ($NR = the new root, log = its log function). That file is also the mark by which
+ # the Quest 2 scripts know that they run on a Quest 3S.
+ Q=$NR/opt/q3s; W=$NR/etc/systemd/system; mkdir -p $Q/firmware $Q/modules
++if [ -e /etc/quest3 ]; then : > $Q/quest3; else rm -f $Q/quest3; fi
+ 
+ # On a disk that cannot be written the port leaves its fix-ups out, and Valve's own hardware services would start.
+ [ "$ROOTMODE" = rw ] || fail "Quest 3S: the disk is not writable"
+@@ -36,6 +37,10 @@ done
+ # The first two give the USB port a new function, and SteamOS's disk hangs on that cable. The desktop starts the others: they
+ # load Quest 2 drivers and firmware and set up its Bluetooth chip.
+ for f in q3susbpc q3spcvr q3swifi q3saudio q3sbt q3sfw; do printf '#!/bin/sh\necho "not on the Quest 3S"\nexit 1\n' > $NR/usr/bin/$f; chmod 755 $NR/usr/bin/$f; done
++if [ -e $Q/quest3 ]; then
++  rm -f $W/*.wants/q3s-vr.service
++  for f in q3svr q3svrd; do printf '#!/bin/sh\necho "SteamVR is not ported to the Quest 3 panels yet"\nexit 1\n' > $NR/usr/bin/$f; chmod 755 $NR/usr/bin/$f; done
++fi
+ mkdir -p $NR/var/lib/q3s; : > $NR/var/lib/q3s/nometabus   # the port's VR profile never lets the GPU sleep
+ # SteamVR: 90 Hz, a sharper picture (the Quest 2 has 72 Hz and 65 %) and the 3S's own controllers. Who chose something else keeps it.
+ # The two marks are the port's: without them its first start deletes panelscale.
+diff --git a/tools/q3s_serve.py b/tools/q3s_serve.py
+index 37d7461..ebabf8e 100644
+--- a/tools/q3s_serve.py
++++ b/tools/q3s_serve.py
+@@ -156,7 +156,7 @@ def main():
+     link = find()
+     print(f'{time.strftime("%X")} connected', flush=True)
+     link.sendall(b'Q3SDISK1' + struct.pack('>Q', disk.size))
+-    logs = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'quest3s', 'logs', time.strftime('%Y-%m-%d-%H%M-steamos'))
++    logs = os.path.join(os.environ.get('Q3_LOGS') or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'quest3s', 'logs'), time.strftime('%Y-%m-%d-%H%M-steamos'))
+     os.makedirs(logs, exist_ok=True)
+     threading.Thread(target=lambda: save_log(find(PORT + 1), os.path.join(logs, 'kernel.log')), daemon=True).start()
+     print('log:', logs, flush=True)

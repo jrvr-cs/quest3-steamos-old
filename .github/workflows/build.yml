@@ -1,0 +1,79 @@
+name: build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  KERNEL: 68d9bc7a4b905ebe1da6ff706206949c2ab827f3
+  UPSTREAM: baebcb388fa6bee4a39560dac6c20e3336b87e1b
+  MAKEVARS: ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- REAL_CC=clang
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross git curl cpio rsync kmod python3
+
+      - name: Fetch the Quest 2 and 3S port
+        run: |
+          git init -q upstream
+          git -C upstream fetch -q --depth 1 https://github.com/Pubert-CS/quest2-steamos.git "$UPSTREAM"
+          git -C upstream checkout -q FETCH_HEAD
+          git -C upstream apply -v ../patches/quest3-port.patch
+
+      - name: Fetch Meta's Quest 3 kernel
+        run: |
+          git init -q kernel-src
+          git -C kernel-src fetch -q --depth 1 https://github.com/facebookincubator/oculus-linux-kernel.git "$KERNEL"
+          git -C kernel-src checkout -q FETCH_HEAD
+          git -C kernel-src apply -v ../upstream/patches/q3s-*.patch ../patches/kernel-newer-clang.patch
+
+      - name: Fetch clang r450784e
+        run: |
+          mkdir clang
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2022/clang-r450784e.tar.gz" | tar -xz -C clang
+
+      - name: Build the kernel and drivers
+        working-directory: kernel-src
+        run: |
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          mkdir ../out
+          cat arch/arm64/configs/vendor/oculus_anorak_defconfig arch/arm64/configs/vendor/oculus_eureka_defconfig ../kernel/steamos.fragment > ../out/.config
+          sed -i 's/^CONFIG_SYSTEM_TRUSTED_KEYS=.*/CONFIG_SYSTEM_TRUSTED_KEYS=""/' ../out/.config
+          make $MAKEVARS O=../out olddefconfig
+          grep '^CONFIG_' ../kernel/steamos.fragment | while read -r option; do grep -qxF "$option" ../out/.config || { echo "not set: $option"; exit 1; }; done
+          make $MAKEVARS O=../out -j"$(nproc)" Image modules
+          make $MAKEVARS O=../out INSTALL_MOD_PATH=../modules INSTALL_MOD_STRIP=1 modules_install > /dev/null
+          rm -f ../modules/lib/modules/*/build ../modules/lib/modules/*/source
+          tar -C ../modules -czf ../modules.tar.gz lib
+
+      - name: Build the headset programs
+        run: |
+          mkdir programs
+          aarch64-linux-gnu-gcc -O2 -static -o programs/q3serve src/q3serve.c
+          aarch64-linux-gnu-gcc -O2 -static -o programs/q3nbd upstream/quest3s/q3nbd.c
+          aarch64-linux-gnu-gcc -O2 -static -o programs/qscreen upstream/qscreen/qscreen.c
+
+      - name: Pack and test
+        run: |
+          mkdir -p parts
+          python3 port/build_parts.py --upstream upstream --kernel out/arch/arm64/boot/Image --modules modules.tar.gz --programs programs
+          python3 port/test_port.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parts
+          path: parts
+          if-no-files-found: error

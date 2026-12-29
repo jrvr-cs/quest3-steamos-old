@@ -1,0 +1,39 @@
+diff --git a/techpack/display/msm/sde_dbg.c b/techpack/display/msm/sde_dbg.c
+index 31b10b6c1..cf45b773b 100755
+--- a/techpack/display/msm/sde_dbg.c
++++ b/techpack/display/msm/sde_dbg.c
+@@ -676,7 +676,7 @@ void sde_mini_dump_add_va_region(const char *name, u32 size, void *virt_addr)
+ 	return;
+ }
+ #else
+-static int sde_register_md_panic_notifer()
++static int sde_register_md_panic_notifer(void)
+ {
+ 	return 0;
+ }
+diff --git a/techpack/eva/msm/eva/cvp_dump.c b/techpack/eva/msm/eva/cvp_dump.c
+index 16b23da36..cfee28101 100644
+--- a/techpack/eva/msm/eva/cvp_dump.c
++++ b/techpack/eva/msm/eva/cvp_dump.c
+@@ -150,7 +150,7 @@ void cvp_va_md_register(char* name, void* notf_blk_ptr)
+ 	}
+ }
+ 
+-void cvp_register_va_md_region()
++void cvp_register_va_md_region(void)
+ {
+ 	if (qcom_va_md_enabled()) {
+ 		cvp_va_md_register("eva_queues", &eva_hfiq_list_notif_blk);
+diff --git a/techpack/video/driver/vidc/src/msm_vidc_debug.c b/techpack/video/driver/vidc/src/msm_vidc_debug.c
+index 7013c63cf..776f56834 100644
+--- a/techpack/video/driver/vidc/src/msm_vidc_debug.c
++++ b/techpack/video/driver/vidc/src/msm_vidc_debug.c
+@@ -380,7 +380,7 @@ static const struct file_operations stability_fops = {
+ };
+ 
+ #ifdef CONFIG_DEBUG_FS
+-struct dentry* msm_vidc_debugfs_init_drv()
++struct dentry* msm_vidc_debugfs_init_drv(void)
+ {
+ 	struct dentry *dir = NULL;
+ 

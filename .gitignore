@@ -1,0 +1,7 @@
+logs/
+firmware/
+steamos/
+parts/
+*.img
+__pycache__/
+lens-alignment.txt

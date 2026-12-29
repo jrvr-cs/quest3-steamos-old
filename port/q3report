@@ -1,0 +1,13 @@
+#!/bin/sh
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin
+R=/tmp/report; mkdir -p $R; cd $R || exit 1
+dmesg > dmesg.txt
+for f in cmdline modules interrupts iomem partitions meminfo cpuinfo; do cat /proc/$f > $f.txt 2>/dev/null; done
+cp /tmp/panel.txt /tmp/eyeshift.txt /tmp/qscreen.log . 2>/dev/null
+tr -d '\0' < /proc/device-tree/model > model.txt
+cat /sys/kernel/debug/dri/0/state > drm-state.txt 2>/dev/null
+for z in /sys/class/thermal/thermal_zone*; do echo "$(cat $z/type) $(cat $z/temp 2>/dev/null)"; done > thermal.txt
+for p in /sys/class/power_supply/*; do echo "== $p"; cat $p/uevent; done > power.txt 2>/dev/null
+for g in /sys/class/kgsl/kgsl-3d0/gpu_model /sys/class/kgsl/kgsl-3d0/gpu_available_frequencies; do echo "$g $(cat $g)"; done > gpu.txt 2>/dev/null
+rm -f fdt.dtb bootconfig
+exec tar czf - -C /tmp report
