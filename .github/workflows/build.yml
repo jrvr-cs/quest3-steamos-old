@@ -46,7 +46,8 @@ jobs:
           git init -q kernel-src
           git -C kernel-src fetch -q --depth 1 https://github.com/facebookincubator/oculus-linux-kernel.git "$KERNEL"
           git -C kernel-src checkout -q FETCH_HEAD
-          git -C kernel-src apply -v ../upstream/patches/q3s-*.patch ../patches/kernel-newer-clang.patch ../patches/quest3-audio-gpr.patch
+          cd kernel-src
+          git apply -v ../upstream/patches/q3s-*.patch ../patches/kernel-newer-clang.patch ../patches/quest3-audio-gpr.patch
 
       - name: Fetch clang r450784e
         run: |
