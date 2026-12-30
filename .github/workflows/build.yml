@@ -41,6 +41,14 @@ jobs:
           git -C upstream checkout -q FETCH_HEAD
           git -C upstream apply -v ../patches/quest3-port.patch
 
+      - name: Build the headset programs
+        run: |
+          mkdir programs
+          aarch64-linux-gnu-gcc -O2 -static -o programs/q3serve src/q3serve.c
+          aarch64-linux-gnu-gcc -D_GNU_SOURCE -O2 -static -o programs/q3nbd upstream/quest3s/q3nbd.c
+          aarch64-linux-gnu-gcc -O2 -static -o programs/qscreen upstream/qscreen/qscreen.c -lm
+          sh src/android/build.sh upstream/quest3s/q3stone.c programs/q3stone
+
       - name: Fetch Meta's Quest 3 kernel
         run: |
           git init -q kernel-src
@@ -67,14 +75,6 @@ jobs:
           make $MAKEVARS O=../out INSTALL_MOD_PATH=../modules INSTALL_MOD_STRIP=1 modules_install > /dev/null
           rm -f ../modules/lib/modules/*/build ../modules/lib/modules/*/source
           tar -C ../modules -czf ../modules.tar.gz lib
-
-      - name: Build the headset programs
-        run: |
-          mkdir programs
-          aarch64-linux-gnu-gcc -O2 -static -o programs/q3serve src/q3serve.c
-          aarch64-linux-gnu-gcc -D_GNU_SOURCE -O2 -static -o programs/q3nbd upstream/quest3s/q3nbd.c
-          aarch64-linux-gnu-gcc -O2 -static -o programs/qscreen upstream/qscreen/qscreen.c
-          sh src/android/build.sh upstream/quest3s/q3stone.c programs/q3stone
 
       - name: Pack and test
         run: |
