@@ -77,9 +77,13 @@ It starts by itself with `5-boot-steamos.bat`. **SteamVR on / off** in the PC wi
 
 Firmware updates are blocked three times during this: the kernel refuses the commands, a guard library in Meta's programs refuses them too, and no firmware image for the motion chip, the cameras' FPGA or the controllers is copied. Any sign of an update in the logs stops everything.
 
+### Tune the tracking
+
+What you see has to be drawn for the place where your head will be when the picture lights up, about 37 ms later. **Tune the tracking** in the PC window corrects what is left: look at something near you in SteamVR, shake your head, and move the right thumbstick up or down until the thing stands still. Press A to keep it. The value is in `/var/lib/q3s/lookahead`, in milliseconds, and counts for the controllers too.
+
 ### Boundary
 
-SteamVR shows walls when you come near the edge of a 2 x 2 m square around the place where you were when it started. The square knows nothing about your room. To set the real edge, press **Draw the boundary** in the PC window while SteamVR runs, then in the headset:
+SteamVR shows walls when you come near the edge of a 2 x 2 m square around the place where you were when it started. The square knows nothing about your room. To set the real edge, hold both thumbsticks in for 3 seconds while SteamVR runs, or press **Draw the boundary** in the PC window. The steps show in the headset:
 
 1. Put the right controller on the floor and squeeze its side button. It vibrates.
 2. Hold the side button, walk along the edge of the free space, and let go. It vibrates longer when the boundary is set.
@@ -88,7 +92,7 @@ It has to be drawn again after every start of SteamOS, and after position tracki
 
 ### Colour cameras
 
-Press both thumbsticks in for a second, or **Cameras on / off** in the PC window, to see the room in SteamVR; the same again switches it off. The pictures are straightened with this headset's own lens calibration and are right at a distance of 1.5 m; nearer things look slightly off.
+While SteamVR runs, press both thumbsticks in together, or **Cameras on / off** in the PC window, to see the room; the same again goes back. The pictures are straightened with this headset's own lens calibration and are right at a distance of 1.5 m; nearer things look slightly off.
 
 **Test the cameras** saves a report with one picture of your room in `logs` on the PC.
 

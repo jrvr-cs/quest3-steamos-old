@@ -713,7 +713,8 @@ def buttons(grip=0.0, sticks=0):
 def test_boundary():
     q3room = program("q3room")
     said, files, buzzes = [], {}, []
-    room = q3room.Room(said.append, lambda seconds, hand=1: buzzes.append(seconds), files.__setitem__)
+    told = []
+    room = q3room.Room(said.append, lambda seconds, hand=1: buzzes.append(seconds), files.__setitem__, lambda text, seconds: told.append(text))
     now = time.monotonic()
     step = [now]
 
@@ -745,7 +746,7 @@ def test_boundary():
     ring = [(drawn[i] / 1000, drawn[i + 1] / 1000) for i in range(2, len(drawn), 2)]
     assert room.step is None and 4 <= len(ring) <= 24 and abs(q3room.area(ring) - 6.0) < 0.25, ring
     assert 2400 <= drawn[0] <= 3000 and 1600 <= drawn[1] <= 2000, drawn[:2]
-    assert len(buzzes) > 10
+    assert len(buzzes) > 10 and "step 1" in told[0] and "step 2" in told[1] and "6.0" in told[-1], told
 
     room.begin(step[0])
     see(901, (0, 1.6, 0), (0, 0.03, 0))
@@ -764,8 +765,53 @@ def test_boundary():
     assert room.ring is None
 
     pressed = lambda n, t: room.toggle(q3room.Look(None, buttons(sticks=n), t), t)
-    assert not pressed(2, 10.0) and not pressed(2, 10.5) and pressed(2, 10.9) and not pressed(2, 12.0)
-    assert not pressed(0, 12.1) and not pressed(1, 12.2) and not pressed(1, 14.0) and not pressed(2, 14.1) and pressed(2, 15.0)
+    assert not pressed(2, 10.0) and not pressed(2, 10.5) and pressed(2, 10.9) == "eyes" and not pressed(2, 12.0) and pressed(2, 13.1) == "draw" and not pressed(2, 20.0)
+    assert not pressed(0, 20.1) and not pressed(1, 20.2) and not pressed(1, 24.0) and not pressed(2, 24.1) and pressed(2, 25.0) == "eyes"
+
+
+def test_tuning():
+    q3room = program("q3room")
+    told, files = [], {}
+    tuner = q3room.Tuner(lambda text, seconds: told.append(text), files.__setitem__, 4)
+
+    def look(tilt, pressed=0):
+        data = bytearray(buttons())
+        struct.pack_into("<2d", data, 8 + 128 + 88, tilt, pressed)
+        return q3room.Look(None, bytes(data), 0.0)
+
+    tuner.begin(0.0)
+    tuner.step(look(0.9), 0.5)
+    assert tuner.value == 4
+    for t in (1.1, 1.2, 1.5):
+        tuner.step(look(0.9), t)
+    assert tuner.value == 8 and files[q3room.AHEAD] == "8\n" and "+8 ms" in told[-1]
+    tuner.step(look(0.0), 1.6)
+    tuner.step(look(-1.0), 1.7)
+    assert tuner.value == 6
+    for t in range(100):
+        tuner.step(look(1.0), 2.0 + t)
+    assert tuner.value == 30 and tuner.on
+    tuner.step(look(0, 1), 200.0)
+    assert not tuner.on and "Saved" in told[-1]
+
+
+def test_notice():
+    q3view = program("q3view")
+    with tempfile.TemporaryDirectory() as room:
+        notice = q3view.Notice(None, f"{room}/notice")
+        assert notice.wanted() == ""
+        q3room = program("q3room")
+        q3room.NOTICE = f"{room}/notice"
+        q3room.notice("One\nTwo", 5)
+        assert notice.wanted() == "One\nTwo\n"
+        q3room.notice("One", -1)
+        assert notice.wanted() == ""
+    try:
+        paper = q3view.Paper()
+    except OSError:
+        return
+    data = ctypes.string_at(paper.write("Boundary, step 1 of 2\nPut the right controller on the floor"), q3view.PAPER[0] * q3view.PAPER[1] * 4)
+    assert len(set(data[2::4])) > 20 and set(data[3::4]) == {255}
 
 
 def camera_calibration():

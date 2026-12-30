@@ -21,7 +21,7 @@ import q3s_serve
 SCALE = 2      # the pictures are half the size of the headset's desktop, 1832 x 1920
 AHEAD = 2      # pictures asked for in advance: one is made while the other is on the cable
 BUTTONS = (('SteamVR on / off', 'r vr'), ('Centre the view', 'r centre'), ('Calibrate head rotation', 'k'), ('Test position tracking', 'r tracking'),
-           ('Cameras on / off', 'r eyes'), ('Draw the boundary', 'r draw'), ('Test the cameras', 'r look'))
+           ('Cameras on / off', 'r eyes'), ('Draw the boundary', 'r draw'), ('Test the cameras', 'r look'), ('Tune the tracking', 'r tune'))
 
 
 def pictures(link):

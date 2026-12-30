@@ -6,17 +6,20 @@ import sys
 import time
 
 POSE, BUTTONS, HAPTIC, AREA = "/dev/shm/q2pose", "/dev/shm/q2ctl", "/dev/shm/q2haptic", "/dev/shm/q3area"
-EYES, DRAW, FLOOR = "/run/q3s/eyes.on", "/run/q3s/draw", "/run/q3smetafloor"
+EYES, DRAW, TUNE, FLOOR, NOTICE = "/run/q3s/eyes.on", "/run/q3s/draw", "/run/q3s/tune", "/run/q3smetafloor", "/run/q3s/notice"
+PICTURES = "/dev/shm/q3eyes"
+AHEAD = "/var/lib/q3s/lookahead"
 SIZE = "/var/lib/q3s/area"
 STATE = "/tmp/q3svr/state"
 LEFT, RIGHT = 0, 1
-STICK = 4
+STICK, A, B = 4, 1, 2
 GRIP = 0.6
 REST = 0.03
 SPACING = 0.08
 PATIENCE = 120
 SMALLEST = 1.0
 CORNERS = 24
+FURTHEST = 30
 
 
 def say(text):
@@ -63,7 +66,7 @@ class Frame:
 class Look:
     def __init__(self, data, buttons, now):
         self.head, self.hands, self.frame, self.run = None, [None, None], Frame(), 0
-        self.grip, self.sticks = [0.0, 0.0], False
+        self.grip, self.sticks, self.tilt, self.pressed = [0.0, 0.0], False, 0.0, 0
         if data and data[96:100] == b"META" and -0.1 < now - struct.unpack_from("<d", data, 104)[0] < 0.3:
             self.head = struct.unpack_from("<3d", data, 72)
             self.run = struct.unpack_from("<I", data, 100)[0]
@@ -78,6 +81,7 @@ class Look:
             values = [struct.unpack_from("<16d", buttons, 8 + 128 * hand) for hand in (LEFT, RIGHT)]
             self.grip = [v[9] for v in values]
             self.sticks = all(int(v[12]) & STICK for v in values)
+            self.tilt, self.pressed = values[RIGHT][11], int(values[RIGHT][12])
 
 
 def area(points):
@@ -151,14 +155,44 @@ def write(path, data):
     os.rename(path + ".new", path)
 
 
+def notice(text, seconds=8.0, write=write):
+    write(NOTICE, f"{time.monotonic() + seconds:.3f}\n{text}\n")
+
+
+class Tuner:
+    def __init__(self, tell, write=write, value=0):
+        self.tell, self.write, self.value, self.on, self.next, self.until = tell, write, value, False, 0.0, 0.0
+
+    def begin(self, now):
+        self.on, self.next, self.until = True, now + 1, now + PATIENCE
+        self.show()
+
+    def show(self):
+        self.tell(f"Tune the tracking: {self.value:+d} ms\nLook at one thing near you and shake your head.\nThing follows your head: right stick up.\nThing runs the other way: right stick down.\nPress A when it stands still.", PATIENCE)
+
+    def step(self, look, now):
+        if look.pressed & A or now > self.until:
+            self.on = False
+            self.tell(f"Saved: {self.value:+d} ms", 3)
+            return
+        if abs(look.tilt) < 0.4:
+            self.next = min(self.next, now)
+        elif abs(look.tilt) > 0.6 and now >= self.next:
+            self.value = max(-FURTHEST, min(FURTHEST, self.value + (2 if look.tilt > 0 else -2)))
+            self.next = now + 0.35
+            self.until = now + PATIENCE
+            self.write(AHEAD, f"{self.value}\n")
+            self.show()
+
+
 class Room:
-    def __init__(self, say=say, buzz=None, write=write):
-        self.say, self.write = say, write
+    def __init__(self, say=say, buzz=None, write=write, tell=notice):
+        self.say, self.write, self.tell = say, write, tell
         self.buzz = buzz or self.vibrate
         self.ring, self.size, self.drawn, self.told = None, None, False, None
         self.frame, self.run = Frame(), 0
         self.step, self.points, self.until, self.held = None, [], 0.0, False
-        self.sticks = None
+        self.sticks, self.long = None, False
 
     @staticmethod
     def vibrate(seconds, hand=RIGHT):
@@ -181,12 +215,14 @@ class Room:
     def begin(self, now):
         self.step, self.points, self.until, self.held = "floor", [], now + PATIENCE, True
         self.say("drawing the boundary. 1: put the right controller on the floor and squeeze its side button")
+        self.tell("Boundary, step 1 of 2\nPut the right controller on the floor\nand squeeze its side (grip) button.", PATIENCE)
 
     def draw(self, look, now):
         hand, grip = look.hands[RIGHT], look.grip[RIGHT] > GRIP
         if now > self.until:
             self.step = None
             self.say("boundary: nothing was drawn, the old one stays")
+            self.tell("Boundary: nothing was drawn", 4)
             self.buzz(0.6)
             return
         if not hand:
@@ -198,6 +234,7 @@ class Room:
                 self.say("floor set. 2: now hold the side button and walk along the edge of the free space, then let go")
                 self.buzz(0.15)
                 self.step, self.until = "edge", now + PATIENCE
+                self.tell("Boundary, step 2 of 2\nHOLD the side button the whole time and walk\nalong the edge of your free space.\nLet go when you are back at the start.", PATIENCE)
         elif self.step == "edge":
             here = look.frame.fixed((hand[0], hand[2]))
             if grip and (self.points or not self.held):
@@ -212,22 +249,28 @@ class Room:
                     self.say(f"that is only {area(ring) if len(ring) > 2 else 0:.1f} square metres, please draw it again")
                     self.points = []
                     self.buzz(0.6)
+                    self.tell("That was too small\nKeep the side button held while you walk\nall the way around, then let go.", PATIENCE)
                 else:
                     self.ring, self.size, self.drawn, self.step = ring, room(ring), True, None
                     self.say(f"boundary set: {area(ring):.1f} square metres, {len(ring)} corners")
                     self.buzz(0.4)
+                    self.tell(f"Boundary set: {area(ring):.1f} square metres", 4)
         self.held = grip
 
     def toggle(self, look, now):
         if not look.sticks:
-            self.sticks = None
-            return False
+            self.sticks, self.long = None, False
+            return None
         if self.sticks is None:
             self.sticks = now
-        if self.sticks and now - self.sticks > 0.8:
-            self.sticks = 0.0
-            return True
-        return False
+        held = now - self.sticks
+        if not self.long and held > 0.6:
+            self.long = "short"
+            return "eyes"
+        if self.long == "short" and held > 3:
+            self.long = "done"
+            return "draw"
+        return None
 
     def look(self, look, now, size):
         if not look.head:
@@ -272,19 +315,59 @@ def running():
         return False
 
 
+def ahead():
+    try:
+        with open(AHEAD) as f:
+            return max(-FURTHEST, min(FURTHEST, int(f.read())))
+    except (OSError, ValueError):
+        return 0
+
+
+def shown():
+    try:
+        with open(PICTURES, "rb") as f:
+            magic, _, _, _, _, count = struct.unpack("<6I", f.read(24))
+        return count if magic == 0x59453351 else 0
+    except (OSError, struct.error):
+        return 0
+
+
 def main():
-    room, checked, active = Room(), 0.0, False
-    opened = False
+    room, tuner, checked, active, was = Room(), Tuner(notice), 0.0, False, False
+    opened, since, greeted = False, 0.0, 0.0
     while True:
         now = time.monotonic()
         if now - checked > 1:
-            checked, active = now, running()
+            checked, was, active = now, active, running()
+            if active and not was:
+                greeted = now + 15
+            if not os.path.exists(EYES):
+                since = 0.0
+            elif not since:
+                since = now
+            elif now - since > 12 and not shown():
+                switch(False)
+                notice("The cameras gave no picture", 5)
         look = Look(shared(POSE, 512), shared(BUTTONS, 264), now)
-        if room.toggle(look, now):
+        if greeted and now > greeted and look.head and not room.step and not tuner.on:
+            greeted = 0.0
+            notice("Press BOTH thumbsticks in to see your room\nPress them again to go back.\nHold them for 3 seconds to draw the boundary.", 12)
+        wish = room.toggle(look, now)
+        if wish == "eyes":
             switch()
             room.vibrate(0.1)
-        if os.path.exists(DRAW):
-            os.unlink(DRAW)
+            notice("Room view is starting ..." if os.path.exists(EYES) else "Room view off", 3)
+        if os.path.exists(TUNE):
+            os.unlink(TUNE)
+            tuner.value = ahead()
+            tuner.begin(now)
+        if tuner.on:
+            tuner.step(look, now)
+            if not tuner.on:
+                say(f"tracking tuned: {tuner.value:+d} ms")
+        if wish == "draw" or os.path.exists(DRAW):
+            if os.path.exists(DRAW):
+                os.unlink(DRAW)
             if not look.head:
                 say("the boundary needs position tracking, and it does not run")
             else:
@@ -303,6 +386,6 @@ def main():
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
-        {"eyes": switch, "draw": lambda: write(DRAW, "")}[sys.argv[1]]()
+        {"eyes": switch, "draw": lambda: write(DRAW, ""), "tune": lambda: write(TUNE, "")}[sys.argv[1]]()
     else:
         main()

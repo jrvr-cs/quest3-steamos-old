@@ -18,6 +18,7 @@ struct ptr { void *p; long more[3]; };
 struct text { char size, s[23]; };
 struct maybe { struct text t; long is_there; };
 struct limit { long ns; int kind; };
+struct list { size_t count; const char *first; };
 struct call { char room[32]; void *f; };
 struct vector { char *from, *to, *room; };
 struct buffer { uint32_t slot, pad, w, h; uint16_t format, pad2; uint32_t layers; uint64_t usage; char middle[0x58 - 0x20]; void *hardware; void *owner; };
@@ -168,10 +169,14 @@ static double moment(uint64_t stamp, double now)
 	return now - 0.035;
 }
 
-static void picture(void *f, void *set)
+static void picture(void *f, void *sets_)
 {
-	const char *s = set;
+	const struct list *all = sets_;
+	if (total < 1) printf("q3eyes: first call: %zx %p\n", all->count, all->first);
+	if (!all->count || all->count > 8 || !all->first) { total++; return; }
+	const char *s = all->first;
 	const int count = *(const uint8_t *)(s + 0x419);
+	if (!words) printf("q3eyes: %d frames in a set\n", count);
 	const double now = seconds(CLOCK_MONOTONIC);
 	struct buffer *held[2] = { 0, 0 };
 	const uint32_t *frames[2] = { 0, 0 };

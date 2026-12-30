@@ -14,6 +14,9 @@ ICD = "/opt/q2gpu/share/vulkan/icd.d/freedreno_icd.aarch64.json"
 MAGIC = 0x59453351
 HEAD = 4096
 KEY = b"quest3.room"
+NOTICE = "/run/q3s/notice"
+PAPER = 1024, 384
+READING = (0.0, -0.12, -1.1)
 WIDTH, CENTRE = 4.2, (0.0, 1.35 - 4.2 / 1536 * 1264 / 2, -1.5)
 SIDE_BY_SIDE = 1 << 10
 RAW_SPACE = 2
@@ -90,6 +93,71 @@ class Pictures:
         return w, h, HEAD + newest * w * h * 4, when
 
 
+class Paper:
+    def __init__(self):
+        lib = self.lib = c.CDLL("libcairo.so.2")
+        number = c.c_double
+        lib.cairo_image_surface_create.restype = lib.cairo_create.restype = lib.cairo_image_surface_get_data.restype = ptr
+        for name, arguments in (("create", (ptr,)), ("surface_flush", (ptr,)), ("image_surface_get_data", (ptr,)), ("set_source_rgba", (ptr, *[number] * 4)), ("set_operator", (ptr, c.c_int)),
+                                ("paint", (ptr,)), ("fill", (ptr,)), ("rectangle", (ptr, *[number] * 4)), ("select_font_face", (ptr, c.c_char_p, c.c_int, c.c_int)),
+                                ("set_font_size", (ptr, number)), ("move_to", (ptr, number, number)), ("show_text", (ptr, c.c_char_p))):
+            getattr(lib, "cairo_" + name).argtypes = arguments
+        self.surface = lib.cairo_image_surface_create(0, *PAPER)
+        self.context = lib.cairo_create(self.surface)
+
+    def write(self, text):
+        lib, g = self.lib, self.context
+        lib.cairo_set_operator(g, 1)
+        lib.cairo_set_source_rgba(g, 0.07, 0.10, 0.15, 1)
+        lib.cairo_paint(g)
+        lib.cairo_set_operator(g, 2)
+        for n, line in enumerate(text.splitlines()[:6]):
+            lib.cairo_select_font_face(g, b"Noto Sans", 0, 0 if n else 1)
+            lib.cairo_set_font_size(g, 38 if n else 44)
+            lib.cairo_set_source_rgba(g, *((0.80, 0.86, 0.93, 1) if n else (1, 1, 1, 1)))
+            lib.cairo_move_to(g, 36, 68 + 56 * n)
+            lib.cairo_show_text(g, line.encode())
+        lib.cairo_surface_flush(self.surface)
+        return lib.cairo_image_surface_get_data(self.surface)
+
+
+class Notice:
+    def __init__(self, overlay, path=NOTICE):
+        self.overlay, self.path, self.shown, self.paper, self.image = overlay, path, "", None, None
+        self.handle = None
+
+    def wanted(self):
+        try:
+            with open(self.path) as f:
+                until, _, text = f.read().partition("\n")
+            return text if time.monotonic() < float(until) else ""
+        except (OSError, ValueError):
+            return ""
+
+    def step(self):
+        text = self.wanted()
+        if text == self.shown:
+            return
+        self.shown = text
+        o = self.overlay
+        if not text:
+            o.hide(self.handle)
+            return
+        if self.handle is None:
+            self.handle = u64()
+            o.check(o.fn(1, u32, c.c_char_p, c.c_char_p, ptr)(KEY + b".notice", b"Notice", c.byref(self.handle)))
+            o.check(o.fn(22, u32, u64, c.c_float)(self.handle, 0.8))
+            o.check(o.follow(self.handle, 0, (c.c_float * 12)(1, 0, 0, READING[0], 0, 1, 0, READING[1], 0, 0, 1, READING[2])))
+            o.fn(20, u32, u64, u32)(self.handle, 100)
+            self.paper = Paper()
+            data = (u64 * 8)()
+            o.check(o.create(1, *PAPER, data))
+            self.image = data, (u64 * 2)(c.addressof(data), 2)
+        o.check(o.update(1, self.paper.write(text), PAPER[0] * 4))
+        o.check(o.texture(self.handle, self.image[1]))
+        o.check(o.show(self.handle))
+
+
 class Overlay:
     def __init__(self):
         lib = c.CDLL("/opt/steamvr/bin/linuxarm64/libopenvr_api.so")
@@ -153,8 +221,8 @@ def steamvr():
 
 
 def main():
-    pictures, poses, overlay = Pictures(), Poses(), None
-    looked = said = 0.0
+    pictures, poses, overlay, notice = Pictures(), Poses(), None, None
+    looked = said = read = 0.0
     drawn = 0
     print("room view: waiting for the cameras")
     while True:
@@ -164,27 +232,31 @@ def main():
             if not steamvr():
                 print("room view: SteamVR has stopped")
                 return
+        if overlay is None:
+            if not steamvr() or not os.path.exists("/dev/shm/q2vr.active"):
+                time.sleep(1)
+                continue
+            overlay = Overlay()
+            notice = Notice(overlay)
+            print("room view: connected to SteamVR")
+        if now - read > 0.1:
+            read = now
+            notice.step()
         poses.note()
         new = pictures.next()
         if new:
             w, h, at, when = new
-            if overlay is None:
-                if not steamvr():
-                    time.sleep(1)
-                    continue
-                overlay = Overlay()
-                print("room view: connected to SteamVR")
             overlay.draw(c.addressof(c.c_char.from_buffer(pictures.map, at)), w, h, poses.at(when))
             drawn += 1
             if now - said > 5:
                 if said:
                     print(f"room view: {drawn / (now - said):.0f} pictures/s, {(time.monotonic() - when) * 1000:.0f} ms old when shown")
                 drawn, said = 0, now
-        elif overlay and overlay.shown and now - pictures.fresh > 1:
+        elif overlay.shown and now - pictures.fresh > 1:
             overlay.clear()
             drawn, said = 0, 0.0
             print("room view: off")
-        time.sleep(0.004 if now - pictures.fresh < 2 else 0.25)
+        time.sleep(0.004 if now - pictures.fresh < 2 else 0.1)
 
 
 if __name__ == "__main__":

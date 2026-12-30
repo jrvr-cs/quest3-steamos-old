@@ -1,5 +1,5 @@
 diff --git a/image/src/hmd/driver_q2hmd.cpp b/image/src/hmd/driver_q2hmd.cpp
-index 063220d..4b782fc 100644
+index 063220d..b857746 100644
 --- a/image/src/hmd/driver_q2hmd.cpp
 +++ b/image/src/hmd/driver_q2hmd.cpp
 @@ -85,6 +85,11 @@ static float crom(float t)
@@ -74,7 +74,63 @@ index 063220d..4b782fc 100644
  		if (OLDLENS) {
  			float ou, ov; distort(e == Eye_Left ? 0 : 1, u, v, &ou, &ov);
  			d.rfRed[0] = d.rfGreen[0] = d.rfBlue[0] = ou; d.rfRed[1] = d.rfGreen[1] = d.rfBlue[1] = ov; return d;
-@@ -1327,6 +1357,36 @@ public:
+@@ -296,9 +326,21 @@ static bool tw_map()
+ // 50% = 0.89 deg, 93; 0% (Reframed VR's default: no velocity at all) = 1.46 deg, 37.  Default 75 (same accuracy as 100,
+ // a quarter fewer wobbles).  /var/lib/q2/predict (0-100) changes it live, read twice a second.
+ static volatile int g_pred_pct = 75;
++// Quest 3: Meta's tracker gives a clean turn rate, so all of it is used, and the wearer sets what is left of the delay (/opt/q3s/room,
++// "Tune the tracking"): /var/lib/q2/lookahead, -40 to 40 ms, head and controllers
++static volatile double g_ahead = 0;
++static void ahead_poll()
++{
++	int fd = open("/var/lib/q2/lookahead", 0), v = 0, sg = 1;
++	if (fd >= 0) { char b[8] = { 0 }; long n = read(fd, b, 7); close(fd); const char *s = b; if (n > 0 && *s == '-') { sg = -1; s++; } while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0'); }
++	if (v > 40) v = 40;
++	double a = sg * v / 1000.0;
++	if (a != g_ahead) { Log("q2hmd: poses %d ms further ahead\n", sg * v); g_ahead = a; }
++}
+ static void pred_poll()
+ {
+-	int fd = open("/var/lib/q2/predict", 0), v = 75;
++	int fd = open("/var/lib/q2/predict", 0), v = QUEST3 ? 100 : 75;
++	if (QUEST3) ahead_poll();
+ 	if (fd >= 0) { char b[8] = { 0 }; long n = read(fd, b, 7); close(fd); if (n > 0 && b[0] >= '0' && b[0] <= '9') { v = 0; for (int i = 0; i < n && b[i] >= '0' && b[i] <= '9'; i++) v = v * 10 + (b[i] - '0'); } }
+ 	if (v > 100) v = 100;
+ 	if (v != g_pred_pct) { Log("q2hmd: head prediction %d%% of the turn rate\n", v); g_pred_pct = v; }
+@@ -757,6 +799,24 @@ public:
+ 			qmul(qz, qy, t1); qmul(t1, qx, mo_q); mo_t[0] = v[3]; mo_t[1] = v[4]; mo_t[2] = v[5];
+ 			Log("q2hmd: %s controller: Meta pose offset %.1f %.1f %.1f deg, %.3f %.3f %.3f m%s\n", slot ? "right" : "left", v[0], v[1], v[2], v[3], v[4], v[5], nv ? " (meta_ctl_offset)" : " (default)");
+ 		}
++		if (QUEST3 && g_input) {   // the laser and the hand poses as fixed parts of the pose, not left to what the controller's model has: the laser runs along Meta's own pointing axis
++			const double D = 3.14159265358979 / 360, back[4] = { mo_q[0], -mo_q[1], -mo_q[2], -mo_q[3] }, m = slot ? -1 : 1;
++			double from[3] = { -mo_t[0], -mo_t[1], -mo_t[2] - 0.04 }, ray[3]; qrot(back, from, ray);
++			const struct { const char *path; double q[4], t[3]; } parts[] = {
++				{ "/pose/tip", { back[0], back[1], back[2], back[3] }, { ray[0], ray[1], ray[2] } },
++				{ "/pose/openxr_aim", { back[0], back[1], back[2], back[3] }, { ray[0], ray[1], ray[2] } },
++				{ "/pose/openxr_grip", { q_cos(20.6 * D), q_sin(20.6 * D), 0, 0 }, { 0.007 * m, -0.00182941, 0.1019482 } },
++				{ "/pose/grip", { q_cos(20.6 * D), q_sin(20.6 * D), 0, 0 }, { 0.007 * m, -0.00182941, 0.1019482 } },
++				{ "/pose/handgrip", { q_cos(5.037 * D), q_sin(5.037 * D), 0, 0 }, { 0, 0.003, 0.097 } } };
++			for (const auto &part : parts) {
++				VRInputComponentHandle_t h = 0; EVRInputError e = g_input->CreatePoseComponent(c, part.path, &h);
++				HmdMatrix34_t mat; double axis[3];
++				for (int k = 0; k < 3; k++) { const double unit[3] = { k == 0 ? 1.0 : 0, k == 1 ? 1.0 : 0, k == 2 ? 1.0 : 0 }; qrot(part.q, unit, axis); for (int i = 0; i < 3; i++) mat.m[i][k] = (float)axis[i]; }
++				for (int i = 0; i < 3; i++) mat.m[i][3] = (float)part.t[i];
++				if (e == VRInputError_None) e = g_input->UpdatePoseComponent(h, &mat, 0);
++				Log("q2hmd: %s %s: %.3f %.3f %.3f m, result %d\n", slot ? "right" : "left", part.path, part.t[0], part.t[1], part.t[2], (int)e);
++			}
++		}
+ 		Log("q2hmd: %s controller (%s, %s, model %s) activated id %u, %d input components\n", slot ? "right" : "left", type,
+ 		    prof && *prof ? prof : "{oculus}/input/touch_profile.json", rm, id, nc);
+ 		return VRInitError_None;
+@@ -949,6 +1009,7 @@ public:
+ 			const double qc[4] = { aim[0], -aim[1], -aim[2], -aim[3] }, ww[3] = { p.vecAngularVelocity[0], p.vecAngularVelocity[1], p.vecAngularVelocity[2] };
+ 			qrot(qc, ww, p.vecAngularVelocity);
+ 		}
++		if (meta) p.poseTimeOffset -= g_ahead;
+ 		{ Lock lk(&g_poselock); pose = p; }
+ 		g_host->TrackedDevicePoseUpdated(id, p, sizeof p);
+ 		for (int k = 0; k < nc; k++) {
+@@ -1327,6 +1388,36 @@ public:
  		setVal<uint64_t>(cont, Prop_CurrentUniverseId_Uint64, id, k_unUint64PropertyTag);
  		Log("q2hmd: play area %d m around %.2f, %.2f\n", m, x, z);
  	}
@@ -111,7 +167,7 @@ index 063220d..4b782fc 100644
  	static int numfile(const char *path)
  	{
  		char b[16]; int fd = open(path, 0); long n = fd >= 0 ? read(fd, b, sizeof b - 1) : 0; if (fd >= 0) close(fd);
-@@ -1353,6 +1413,7 @@ public:
+@@ -1353,6 +1444,7 @@ public:
  		if (cfg("restartNow")) { g_set->SetInt32("driver_q2hmd", "restartNow", 0, &e); again = 3; }   // a moment later: the choices are saved first
  		if (again && !--again) ask("restart now\n");
  		if (!pcvr && (m != area || (m > 0 && polls == 25))) { DriverPose_t p = GetPose(); area = m; PlayArea(m, p.vecPosition[0], p.vecPosition[2]); }
@@ -119,7 +175,7 @@ index 063220d..4b782fc 100644
  		if (polls % 20 != 5) return;   // about every 10 s: the battery, also for SteamVR's own battery sign
  		int cap = numfile("/sys/class/power_supply/bq27z561-0/capacity"), t = numfile("/sys/class/power_supply/battery/temp"); char s = 0;
  		if (cap < 0) cap = numfile("/sys/class/power_supply/battery/capacity");
-@@ -1481,7 +1542,7 @@ public:
+@@ -1481,7 +1573,7 @@ public:
  		setVal<float>(c, Prop_DisplayFrequency_Float, (float)envi("Q2VR_HZ", 72), k_unFloatPropertyTag);
  		// eye separation from the IPD slider position (Meta: 1 = 58 mm, 2 = 63 mm, 3 = 68 mm)
  		cont = c;
@@ -128,7 +184,16 @@ index 063220d..4b782fc 100644
  		if (mm) ipd = mm / 1000.0f;
  		setVal<float>(c, Prop_UserIpdMeters_Float, ipd, k_unFloatPropertyTag); ipd_mm = (int)(ipd * 1000 + 0.5f);
  		Log("q2hmd: eyes: IPD %d mm (slider position %d), left eye on the %s half of the panel\n", ipd_mm, IPDPOS, envi("Q2VR_EYESWAP", 0) ? "lower" : "upper");
-@@ -1581,11 +1642,11 @@ public:
+@@ -1561,7 +1653,7 @@ public:
+ 				q2ts n; clock_gettime(1 /*CLOCK_MONOTONIC*/, &n);
+ 				double age = (n.tv_sec + n.tv_nsec * 1e-9) - o[4];
+ 				static int pto = envi("Q2VR_POSEAGE", 1);
+-				if (pto && age > 0 && age < 0.1) p.poseTimeOffset = -age;
++				if (pto && age > 0 && age < 0.1) p.poseTimeOffset = -age - g_ahead;
+ 			}
+ 			// angular velocity (head frame, as q2pose has it) so SteamVR can predict ahead
+ 			double ps = g_pred_pct / 100.0;   // desk-389
+@@ -1581,11 +1673,11 @@ public:
  			// neck model (Oculus SDK defaults, as in nicolas-riera/quest1-steamos): the eyes sit 7.5 cm above and
  			// 8.05 cm in front of the neck pivot, so turning the head also moves them a little. Q2VR_NECK=0 turns it off.
  			static int neck = envi("Q2VR_NECK", 1);
@@ -142,7 +207,7 @@ index 063220d..4b782fc 100644
  				// desk-248: linear velocity too, so SteamVR predicts position (not only rotation) to the photon time
  				for (int i = 0; i < 3; i++) { double v = g_meta_vel[i]; p.vecVelocity[i] = (v == v && v > -20 && v < 20) ? v : 0; }
  				if (!said) { said = true; Log("q2hmd: 6DoF head tracking from Meta's tracker\n"); }
-@@ -1593,6 +1654,8 @@ public:
+@@ -1593,6 +1685,8 @@ public:
  				static double amax, asum; static long an; static int cnt;
  				double a = g_meta_age * 1000; asum += a; an++; if (a > amax) amax = a;
  				if (++cnt >= 5000) { Log("q2hmd: Meta pose age avg %.2f ms, max %.2f ms\n", asum / an, amax); cnt = 0; amax = asum = 0; an = 0; }
@@ -151,7 +216,7 @@ index 063220d..4b782fc 100644
  			} else if (neck) {
  				const double n[3] = { 0, 0.075, -0.0805 };
  				double ux = 2 * (y * n[2] - z * n[1]), uy = 2 * (z * n[0] - x * n[2]), uz = 2 * (x * n[1] - y * n[0]);
-@@ -1628,7 +1691,7 @@ public:
+@@ -1628,7 +1722,7 @@ public:
  			if (n) Log("q2hmd: lens centre adjusted %+.1f mm toward the nose\n", sg * n * 0.1f);
  		}
  		Log("q2hmd: lens model %s, IPD slider position %d: FOV inner %.3f outer %.3f up %.3f down %.3f (tan), lens %.1f mm in\n",
@@ -161,7 +226,7 @@ index 063220d..4b782fc 100644
  		hmd = new Q2Hmd();
  		bool ok = g_host->TrackedDeviceAdded("Q2HMD-0001", TrackedDeviceClass_HMD, hmd);
 diff --git a/image/src/init/init b/image/src/init/init
-index c408488..ede01a8 100644
+index c408488..0f61e94 100644
 --- a/image/src/init/init
 +++ b/image/src/init/init
 @@ -1433,7 +1433,7 @@ fi
@@ -468,7 +533,17 @@ index c408488..ede01a8 100644
      systemctl reset-failed q3s-meta 2>/dev/null; bash /opt/q3s/meta/island-inner.sh live </dev/null >/dev/null 2>&1 && META=1
    fi
    L "head tracking: Meta's (q3s-meta $(systemctl is-active q3s-meta), log /var/log/q3s/metapose.txt)"
-@@ -3789,7 +3918,7 @@ L "starting vrserver for ${T}s (driver $D, ICD $ICD)"
+@@ -3749,6 +3878,9 @@ elif [ -S /run/q2kms-ctl.sock ]; then q2kms hz 90 >/dev/null 2>&1; fi
+ export Q2VR_PANEL_HZ=$PANELHZ; echo "$VRHZ" > /run/q2vrhz
+ [ "$VRHZ" = "$PREFHZ" ] || sed -i "s/\\(\"\\(preferredR\\|r\\)efreshRate\": *\\)[0-9]*/\\1$VRHZ/" "$CFG/steamvr.vrsettings"
+ PDEF=22; [ -e /run/q2kms.ready ] && case $PANELHZ in 60) PDEF=35;; 72) PDEF=32;; 120) PDEF=24;; *) PDEF=27;; esac   # desk-454: 60 and 120 are worked out (15 ms lead + one refresh + the 1-3 ms left over at 90 and 72), not measured; desk-371: zero-copy with the 13 ms vsync lead: tick -> on the panel 24 ms at 90 Hz; desk-378: one refresh is 13.9 ms at 72 Hz; desk-379: 15 ms lead -> 26 ms -> 27; desk-382: 72 Hz measured 31 ms -> 32
++# The Quest 3's backlight flashes once per picture, for about 1 ms at the end of its refresh (Meta's dsi_panel.c: frame + overlap - pulse =
++# 10.5 ms after its start at 90 Hz): a picture is seen 15 ms lead + one refresh + 11 ms after the tick
++[ ! -e /opt/q3s/quest3 ] || PDEF=37
+ PHOTON=$(cat /var/lib/q2/photonms 2>/dev/null | tr -cd 0-9); PHOTON=${PHOTON:-$PDEF}   # desk-140: 16 -> 22 ms (layer copy + panel copy + scan-out measured ~20 ms); Ctrl+Alt+P cycles
+ # desk-455: a page of our own in SteamVR's settings.  driver_q2hmd hands a choice to settings.py (/run/user/1000/q2-set), which keeps it for the next start.
+ # SteamVR's own "Restart SteamVR" button there needs its desktop window, which does not run here: hence the one on the page.
+@@ -3789,7 +3921,7 @@ L "starting vrserver for ${T}s (driver $D, ICD $ICD)"
  # Quest 2 and Quest 3S (/opt/q3s): after rotation, panel rows 0..1831 are the physical right eye.
  LEFT_LOWER=0
  rm -f /run/q2-left-lower
@@ -477,7 +552,7 @@ index c408488..ede01a8 100644
     { grep -Eq '(^|[[:space:]])androidboot\.hardware=hollywood([[:space:]]|$)' /proc/cmdline &&
       tr -d '\000' < /proc/device-tree/model | grep -Eq '^Hollywood( \([^)]+\))?$'; }; then
    LEFT_LOWER=1
-@@ -3811,7 +3940,19 @@ if [ "$PANELHZ" -le 72 ] && [ -s /run/q2kms.scale ] && [ "$LEFT_LOWER" = 1 ]; th
+@@ -3811,7 +3943,19 @@ if [ "$PANELHZ" -le 72 ] && [ -s /run/q2kms.scale ] && [ "$LEFT_LOWER" = 1 ]; th
  fi
  PSCALE=$(cat /var/lib/q2/panelscale 2>/dev/null | tr -cd 0-9); PSCALE=${PSCALE:-$PDEFAULT}
  DISPENV=""
@@ -498,7 +573,7 @@ index c408488..ede01a8 100644
    # desk-374: height a multiple of 4 too - turnip pads a linear image to 4 rows, and the direct scanout (layer) draws
    # into q2kmsd's buffers as linear images: 2930 rows needed 2 rows more than the buffer had (copy path again)
    PW=$(( 1920 * PSCALE / 100 / 4 * 4 )); PH=$(( 3664 * PSCALE / 100 / 4 * 4 ))
-@@ -3867,7 +4008,7 @@ export Q2VR_KMSTRIM=$(cat /var/lib/q2/kmstrim 2>/dev/null | tr -cd 0-9 | grep .
+@@ -3867,7 +4011,7 @@ export Q2VR_KMSTRIM=$(cat /var/lib/q2/kmstrim 2>/dev/null | tr -cd 0-9 | grep .
  # desk-367: late reprojection (timewarp) in the display layer; /var/lib/q2/tw: 0 (default) = the transfer copy (1.45 ms
  # of GPU a frame; it stalled to ~9 fps only under Facet), 2 = plain shader copy (exact pixels, ~2.0 ms), 1 = timewarp
  # (render pose held per tick, re-aimed at the newest pose; resamples the finished picture)
@@ -507,7 +582,7 @@ index c408488..ede01a8 100644
  # desk-433: size of the rendered view, % of Meta's own (100-130); the extra keeps its black edges out of sight
  export Q2VR_FOV=$(cat /var/lib/q2/fov 2>/dev/null | tr -cd 0-9 | grep . || echo 110)
  ${TUPRIO:+export TU_KGSL_PRIO=$TUPRIO}
-@@ -3988,7 +4129,8 @@ import math, os, select, signal, struct, sys, time
+@@ -3988,7 +4132,8 @@ import math, os, select, signal, struct, sys, time
  
  PIDF = '/run/q2headtrack.pid'
  TRIG = '/dev/shm/q2ht-'     # hotkeys run as the desktop user: they drop a trigger file, the root daemon picks it up
@@ -517,7 +592,7 @@ index c408488..ede01a8 100644
      open(TRIG + sys.argv[1], 'w').close()
      sys.exit(0)
  
-@@ -4008,6 +4150,7 @@ os.ftruncate(fd, 4096); os.fchmod(fd, 0o644)
+@@ -4008,6 +4153,7 @@ os.ftruncate(fd, 4096); os.fchmod(fd, 0o644)
  import mmap
  pm = mmap.mmap(fd, 4096)
  seq = 0
@@ -525,7 +600,7 @@ index c408488..ede01a8 100644
  def publish(q, w, t):
      global seq
      seq += 1; struct.pack_into('<I', pm, 0, seq)          # odd: writing
-@@ -4023,7 +4166,9 @@ def wr(p, v):
+@@ -4023,7 +4169,9 @@ def wr(p, v):
      except Exception as e:
          log('warn %s: %s' % (p, e))
  wr('/sys/class/firmware/timeout', 1)
@@ -536,7 +611,7 @@ index c408488..ede01a8 100644
  FAKE = os.environ.get('Q2HT_FAKE')   # test hook: synthetic IMU (up axis -x, yaw 90 deg/s for 1 s after 2 s)
  try:
      if FAKE: raise StopIteration
-@@ -4043,6 +4188,7 @@ if not FAKE:
+@@ -4043,6 +4191,7 @@ if not FAKE:
  # command; it does not acquire image pixels. This process remains the sole
  # SyncBoss owner.
  def _camera_enabled():
@@ -544,7 +619,7 @@ index c408488..ede01a8 100644
      if 'Q2HT_CAMERA' in os.environ:
          return os.environ.get('Q2HT_CAMERA', '').strip() == '1'
      try:
-@@ -4333,26 +4479,78 @@ def fake_samples():
+@@ -4333,26 +4482,78 @@ def fake_samples():
          else:                                          # worn upright, turns left 90 deg between 3 and 4 s
              yaw = 90.0 if 3.0 <= ts < 4.0 else 0.0
              yield t, (1.0, 0.0, 0.0), (yaw, 0.0, 0.0)   # Quest 2 mounting: IMU +x = up
@@ -635,7 +710,7 @@ index c408488..ede01a8 100644
              seen[ty] = seen.get(ty, 0) + 1
              if ty in (0x8f, 0x90, 0x93):
                  try: ctl_packet(ty, d)
-@@ -4360,13 +4558,20 @@ def samples():
+@@ -4360,13 +4561,20 @@ def samples():
                      CST['bad'] += 1
                      if CST['bad'] <= 5: log('controller packet error %r: %s' % (e, d.hex()))
                  continue
@@ -663,7 +738,7 @@ index c408488..ede01a8 100644
              ctl_stats()
  
  # ---- quaternion helpers (w, x, y, z) ----
-@@ -4403,7 +4608,23 @@ def to_head(v, m):
+@@ -4403,7 +4611,23 @@ def to_head(v, m):
  DEFAULT = ((1, 0, 0), (0, 0, 1))
  ORIENTS = [DEFAULT] + [(u, f) for u in AX for f in AX if sum(x*y for x, y in zip(u, f)) == 0 and (u, f) != DEFAULT]
  MAPF = '/var/lib/q2/imu_map2'
@@ -687,7 +762,7 @@ index c408488..ede01a8 100644
      u, f = ORIENTS[i % len(ORIENTS)]; return (cross(f, u), u, f)
  state = {'k': 0, 'recenter': False, 'remap': False}
  try:
-@@ -4432,7 +4653,7 @@ def _on_term(*a):
+@@ -4432,7 +4656,7 @@ def _on_term(*a):
  
  signal.signal(signal.SIGTERM, _on_term)
  signal.signal(signal.SIGINT, _on_term)
@@ -696,7 +771,7 @@ index c408488..ede01a8 100644
      try: os.unlink(TRIG + f)
      except Exception: pass
  # look-ahead: the published orientation is predicted this far ahead (gyro rate x time) to hide the display delay;
-@@ -4450,6 +4671,12 @@ def poll_triggers():
+@@ -4450,6 +4674,12 @@ def poll_triggers():
              try:
                  os.makedirs(os.path.dirname(PREDF), exist_ok=True); open(PREDF, 'w').write('%d\n' % state['pred'])
              except Exception: pass
@@ -709,7 +784,7 @@ index c408488..ede01a8 100644
      if os.path.exists(TRIG + 'recenter'):
          os.unlink(TRIG + 'recenter'); state['recenter'] = True
      if os.path.exists(TRIG + 'next'):
-@@ -4544,7 +4771,7 @@ log('calibrated from %d samples: accel %+.2f %+.2f %+.2f g ; gyro bias %+.2f %+.
+@@ -4544,7 +4774,7 @@ log('calibrated from %d samples: accel %+.2f %+.2f %+.2f g ; gyro bias %+.2f %+.
      % (n, acc_m[0], acc_m[1], acc_m[2], bias[0], bias[1], bias[2], state['k'], axes_str(M),
         '' if level else ' ; headset not upright (lying down?) - will recenter once it is worn'))
  pending_auto = not level; level_t = 0.0
@@ -718,7 +793,7 @@ index c408488..ede01a8 100644
  
  # initial orientation: tilt from gravity, yaw 0
  def tilt_quat(acc_head):
-@@ -4555,13 +4782,14 @@ def tilt_quat(acc_head):
+@@ -4555,13 +4785,14 @@ def tilt_quat(acc_head):
      return (math.cos(ang / 2), ax[0]*math.sin(ang / 2), ax[1]*math.sin(ang / 2), ax[2]*math.sin(ang / 2))
  q = tilt_quat(to_head(acc_m, M))
  BW = dict(n=0, t=0.0, s=[0.0, 0.0, 0.0], q=[0.0, 0.0, 0.0], moving=False, fixed=cal_ok, far=[], saved=time.time())
@@ -734,7 +809,7 @@ index c408488..ede01a8 100644
          log('mounting #%d now: head axes %s' % (state['k'], axes_str(M)))
      if state['recenter']:
          state['recenter'] = False
-@@ -4641,6 +4869,9 @@ for t, a, g in gen:
+@@ -4641,6 +4872,9 @@ for t, a, g in gen:
              if ang > 1e-9:
                  sn = math.sin(ang / 2) / (ang / pdt)
                  qp = qnorm(qmul(q, (math.cos(ang / 2), wf[0]*sn, wf[1]*sn, wf[2]*sn)))
@@ -744,7 +819,7 @@ index c408488..ede01a8 100644
          publish(qp, wf, now); HEAD['q'] = q        # desk-223: SteamVR predicts from this rate: the lightly smoothed one
      if now - tstat > 10:
          tstat = now
-@@ -5422,8 +5653,14 @@ Q2VRDASH_EOF
+@@ -5422,8 +5656,14 @@ Q2VRDASH_EOF
  import fcntl, mmap, os, struct, sys, time
  
  OUT = []
@@ -759,7 +834,7 @@ index c408488..ede01a8 100644
      if len(OUT) > 4000: OUT[2000:3000] = ['...']   # desk-440: q2kmsd runs for days; keep the start and the newest
  LOGF = {'test': '/var/log/q2/kms-test.txt', 'serve': '/var/log/q2/kmsd.txt'}.get(sys.argv[1] if len(sys.argv) > 1 else '', '/var/log/q2/kms.txt')
  def save(sync=True):   # sync=False: no wait for the flash - from the display loop while VR frames are due
-@@ -5477,7 +5714,9 @@ def getprops(fd, obj, otype):
+@@ -5477,7 +5717,9 @@ def getprops(fd, obj, otype):
          res[name] = (pid, val)
      return res
  
@@ -769,7 +844,7 @@ index c408488..ede01a8 100644
      # DRM_IOCTL_MODE_ATOMIC 0xBC: flags, count_objs, objs_ptr, count_props_ptr, props_ptr, prop_values_ptr, reserved, user_data
      import ctypes
      objs = list(objprops.keys())
-@@ -5920,7 +6159,10 @@ def serve(fd, info):
+@@ -5920,7 +6162,10 @@ def serve(fd, info):
      def fail(why):
          P('kmsd: NOT taking over: %s' % why); save()
          open('/run/q2kms.failed', 'w').write(why + '\n'); sys.exit(2)
@@ -781,7 +856,7 @@ index c408488..ede01a8 100644
      crtc = info['crtcs'][0] if info['crtcs'] else 0
      if not con: fail('no connected display (crtc %d)' % crtc)
      q3s = os.path.exists('/etc/q3s')   # another display engine: its registers are not read, the mode is set by us
-@@ -5928,13 +6170,13 @@ def serve(fd, info):
+@@ -5928,13 +6173,13 @@ def serve(fd, info):
      if modeset:
          # kexec: nothing handed the lit panel over (no cont-splash), so the CRTC is off - switch it on ourselves
          # with the panel's own 90 Hz mode (DSI-1 lists 120/90/72/60; never anything else)
@@ -798,7 +873,7 @@ index c408488..ede01a8 100644
      try:
          en, ht, vt = (1, 432, 4916) if modeset else intf_timing()
      except Exception as e:
-@@ -5981,10 +6223,9 @@ def serve(fd, info):
+@@ -5981,10 +6226,9 @@ def serve(fd, info):
          while not os.path.exists('/run/q2kms.go'):
              if os.path.exists('/run/q2kms.giveup'): fail('the desktop stopped waiting')
              time.sleep(0.05)
@@ -810,7 +885,7 @@ index c408488..ede01a8 100644
      off = struct.unpack_from('<Q', ioctl(fd, IOWR(0xB3, 16), struct.pack('<IIQ', handle, 0, 0)), 8)[0]
      mm = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=off)
      try:   # start with the desktop frame the GPU warp left, else black
-@@ -6041,6 +6282,7 @@ def serve(fd, info):
+@@ -6041,6 +6285,7 @@ def serve(fd, info):
          blob = struct.unpack_from('<I', ioctl(fd, IOWR(0xBD, 16), struct.pack('<QII', ctypes.addressof(rb), 68, 0)), 12)[0]
          switch_on = {crtc: [(cp['MODE_ID'][0], blob), (cp['ACTIVE'][0], 1)],
                       con['id']: [(getprops(fd, con['id'], 0xc0c0c0c0)['CRTC_ID'][0], crtc)]}
@@ -818,7 +893,7 @@ index c408488..ede01a8 100644
      else:
          try:
              ioctl(fd, IOWR(0xA2, 104), struct.pack('<QIIIIIII', ctypes.addressof(conarr), 1, crtc, fb, 0, 0, 0, 1) + mraw)
-@@ -6054,22 +6296,25 @@ def serve(fd, info):
+@@ -6054,22 +6299,25 @@ def serve(fd, info):
      if q3s:
          ids = sorted(p['id'] for p in info['planes'] if p['poss'] & (1 << info['crtcs'].index(crtc)) and 'SRC_X' in p['props'])
          pairs = [(a, b) for a in ids for b in ids if a < b][:40]
@@ -853,7 +928,7 @@ index c408488..ede01a8 100644
      try:
          if q3s: raise OSError('not read on a Quest 3S')
          en, ht, vt = intf_timing()
-@@ -6100,7 +6345,7 @@ def serve(fd, info):
+@@ -6100,7 +6348,7 @@ def serve(fd, info):
      open('/run/q2kms.ready', 'w').write('-K %s\n' % sp)
      P('kmsd: ready - q2blit -K %s draws into the scanout buffer (%s)' % (sp, 'split' if split else 'one plane')); save()
      try:
@@ -862,7 +937,7 @@ index c408488..ede01a8 100644
      except Exception:
          pass
      # desk-160: zero-copy VR.  The VR display layer (inside vrcompositor) gets VRN extra scanout buffers as dma-bufs,
-@@ -6117,12 +6362,12 @@ def serve(fd, info):
+@@ -6117,12 +6365,12 @@ def serve(fd, info):
      # free for the GPU).  The compositor then draws its final (lens-distorted) image with fewer pixels - that pass was
      # 7 million pixels per frame.  Which planes can scale is tested here (TEST_ONLY commits: nothing is changed).
      def pair_req(pair, fbid, sw, sh):
@@ -879,7 +954,7 @@ index c408488..ede01a8 100644
              if 'zpos' in pp: d[pid].append((pp['zpos'][0], 0))
          return d
      def off_req(pair, keep=()):
-@@ -6134,19 +6379,20 @@ def serve(fd, info):
+@@ -6134,19 +6382,20 @@ def serve(fd, info):
      scale_pair = None
      if split:
          try:
@@ -905,7 +980,7 @@ index c408488..ede01a8 100644
              drop_fbs([[th, tfb, -1]])   # was only tested with, never shown (16 MB)
          except OSError as e:
              P('kmsd: scaling test: %s' % e)
-@@ -6215,8 +6461,7 @@ def serve(fd, info):
+@@ -6215,8 +6464,7 @@ def serve(fd, info):
              req = pair_req(vr['pair'], vr['fbs'][k], vr['w'], vr['h'])
              req.update(off_req(split, keep=vr['pair']))
          else:
@@ -915,7 +990,7 @@ index c408488..ede01a8 100644
          atomic(fd, req, flags)
          vr['first'] = False
      def vr_end(why):
-@@ -6280,7 +6525,7 @@ def serve(fd, info):
+@@ -6280,7 +6528,7 @@ def serve(fd, info):
          if kind == 'desktop' and vcl and vr and vr.get('kind') == 'vr':
              c.sendall(b'BUSY\n'); c.close(); return
          if load and kind == 'vr': load_until = min(load_until, time.monotonic() + 20)   # its first picture ends the loading picture
@@ -924,7 +999,7 @@ index c408488..ede01a8 100644
              c.sendall(b'NOVR\n'); c.close(); P('kmsd: VR display %dx%d refused' % (w, h)); return
          pair = split if (w, h) == (W, H) else scale_pair
          if not pair:
-@@ -6299,7 +6544,7 @@ def serve(fd, info):
+@@ -6299,7 +6547,7 @@ def serve(fd, info):
          socket.send_fds(c, [('VRBUF %d %d %d %d %d\n' % (VRN, w, h, pitch_, size_)).encode()], [m[2] for m in made])
          vcl = c; vr = dict(pair=pair, w=w, h=h, fbs=fbs_, first=True, kind=kind)
          if kind == 'vr': desk_blit(True)
@@ -933,7 +1008,7 @@ index c408488..ede01a8 100644
      blanked = False   # q2sleep standby: planes disabled, CRTC/mode kept active (no DSI off/on, no timing change)
      def blank_panel():
          nonlocal blanked, pending, queued, onscreen, hz_req
-@@ -7720,7 +7965,7 @@ Q2PK_EOF
+@@ -7720,7 +7968,7 @@ Q2PK_EOF
    # charger driver's estimate) and "bq27z561-0" (the fuel-gauge chip measuring the cell - the accurate one), so UPower
    # and Steam listed two batteries.  UPower alone is kept from reading the charger driver's node; charging is untouched.
    QB=$(readlink -f /sys/class/power_supply/battery 2>/dev/null)
@@ -943,10 +1018,23 @@ index c408488..ede01a8 100644
      printf '[Service]\nInaccessiblePaths=-%s\n' "$QB" > $NR/etc/systemd/system/upower.service.d/q2-onebattery.conf
    fi
 diff --git a/image/src/island/metapose.c b/image/src/island/metapose.c
-index 4e18dfb..f678836 100644
+index 4e18dfb..7a36fb6 100644
 --- a/image/src/island/metapose.c
 +++ b/image/src/island/metapose.c
-@@ -449,6 +449,7 @@ hands:
+@@ -338,9 +338,10 @@ static void ctl_update_v5(int mem, int pid, double tn, const double off[3])
+ 	}
+ 	int hf = angframe < 0 ? 1 : angframe;
+ 	// /var/lib/q2/meta_ctl_vel: scale for Meta's controller velocity (prediction here and in SteamVR), default 0.5 (1 = bounce, 0 = trails)
+-	static double vs = 0.5, vs_t = -100;
++	static double vs = 0.5, vs_t = -100, vs0 = 0.5;
++	if (vs_t < 0) { int q3 = openat("/opt/q3s/quest3", 0, 0); if (q3 >= 0) { cls(q3); vs0 = 0.8; } }   // Quest 3: the hands trailed
+ 	if (tn - vs_t > 2) {
+-		vs_t = tn; vs = 0.5;
++		vs_t = tn; vs = vs0;
+ 		int fd = openat("/var/lib/q2/meta_ctl_vel", 0, 0);
+ 		if (fd >= 0) { char b[32]; long n = rd(fd, b, sizeof b - 1); cls(fd); if (n > 0) { b[n] = 0; const char *p = b; vs = pnum(&p); } }
+ 	}
+@@ -449,6 +450,7 @@ hands:
  // Quest 3S: recentering. Straight ahead, below the head and its height are those of the first pose, when the headset may still lie on a
  // desk. When /run/q2metarecenter appears (quest3s/wear.py) they become those of now: the head at 0, 1.6 m, 0, looking along -z.
  static double yc = 1, ys, yt[3];   // turn about up (cosine and sine of half the angle), then shift
@@ -954,7 +1042,7 @@ index 4e18dfb..f678836 100644
  static void yturn(double v[3]) { double c = yc * yc - ys * ys, s = 2 * yc * ys, x = v[0]; v[0] = c * x + s * v[2]; v[2] = c * v[2] - s * x; }
  static void yturnq(double q[4]) { double w = q[0], x = q[1], y = q[2], z = q[3]; q[0] = yc * w - ys * y; q[1] = yc * x + ys * z; q[2] = yc * y + ys * w; q[3] = yc * z - ys * x; }
  static void recenter(const double q[4], const double head[3])
-@@ -456,7 +457,7 @@ static void recenter(const double q[4], const double head[3])
+@@ -456,7 +458,7 @@ static void recenter(const double q[4], const double head[3])
  	double n = __builtin_sqrt(q[0] * q[0] + q[2] * q[2]), p[3] = { head[0], head[1], head[2] };
  	if (n < 0.1) return;   // upside down: there is no straight ahead
  	yc = q[0] / n; ys = -q[2] / n; yturn(p);
@@ -963,7 +1051,7 @@ index 4e18dfb..f678836 100644
  }
  #endif
  __attribute__((used)) int q2main(int argc, char **argv)
-@@ -569,6 +570,9 @@ __attribute__((used)) int q2main(int argc, char **argv)
+@@ -569,6 +571,9 @@ __attribute__((used)) int q2main(int argc, char **argv)
  			// with the velocity that point really has (v + w x r).
  			if (privhead) {
  				static double eo[3] = { 0, 0.07, 0 }; static double eo_t = -100;
@@ -973,7 +1061,7 @@ index 4e18dfb..f678836 100644
  				if (tn - eo_t > 5) {
  					eo_t = tn;
  					int fd = openat("/var/lib/q2/meta_eye_offset", 0, 0);
-@@ -597,6 +601,13 @@ __attribute__((used)) int q2main(int argc, char **argv)
+@@ -597,6 +602,13 @@ __attribute__((used)) int q2main(int argc, char **argv)
  			{
  				double q[4] = { nw, nx, ny, nz }, p[3] = { px + off[0], py + off[1], pz + off[2] }, v[3] = { vx, vy, vz }, a[3] = { aax, aay, aaz }, l[3] = { lax, lay, laz };
  				if (frames % 16 == 0 && sc(35, -100, (long)"/run/q2metarecenter", 0, 0, 0, 0) == 0) { recenter(q, p); L("recentered\n"); flushlog(1); }
@@ -987,7 +1075,7 @@ index 4e18dfb..f678836 100644
  				yturnq(q); yturn(p); yturn(v); yturn(a); yturn(l);
  				nw = q[0]; nx = q[1]; ny = q[2]; nz = q[3]; vx = v[0]; vz = v[2]; aax = a[0]; aaz = a[2]; lax = l[0]; laz = l[2];
  				px = p[0] + yt[0] - off[0]; py = p[1] + yt[1] - off[1]; pz = p[2] + yt[2] - off[2];
-@@ -619,6 +630,11 @@ __attribute__((used)) int q2main(int argc, char **argv)
+@@ -619,6 +631,11 @@ __attribute__((used)) int q2main(int argc, char **argv)
  				for (int i = 0; i < 3; i++) { cd[5 + i] = CO[h].p[i]; cd[8 + i] = CO[h].v[i]; cd[11 + i] = CO[h].w[i]; }
  				*(volatile u32 *)(b + 4) = *(volatile u32 *)(b + 4) + 1; *(volatile u32 *)b = 0x4c54434d;   /* 'MCTL' */
  			}
@@ -1379,10 +1467,10 @@ index f81fce2..da0d6d9 100644
  		infd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
  		if (infd < 0) { perror("/dev/kmsg"); return 1; }
 diff --git a/quest3s/hardware.sh b/quest3s/hardware.sh
-index 628410b..90bd962 100644
+index 628410b..c2dd91d 100644
 --- a/quest3s/hardware.sh
 +++ b/quest3s/hardware.sh
-@@ -1,5 +1,52 @@
+@@ -1,5 +1,53 @@
  #!/bin/sh
  # /opt/q3s/hardware (q3s-hardware.service): battery, Wi-Fi and Bluetooth.
 +if [ -e /opt/q3s/quest3 ]; then ( n=0; while :; do
@@ -1428,6 +1516,7 @@ index 628410b..90bd962 100644
 +  elif [ "$s" = Discharging ]; then t="the cable gives $((${gives:-0} / 1000)) mA, which is less than SteamOS uses: the battery loses $((${now:-0} / 1000)) mA"
 +  else t="$s with $((${now:-0} / 1000)) mA, the cable gives $((${gives:-0} / 1000)) mA"; fi
 +  echo "q3s-battery: $(cat $g/capacity 2>/dev/null)%, $t" > /dev/kmsg
++  [ ! -e /opt/q3s/quest3 ] || for f in /sys/class/drm/card*/{blu_max_overlap_us,blu_current_duty_cycle,backlight_timing,vsync_timing,measured_fps}; do [ ! -e "$f" ] || echo "q3s-power: ${f##*/} $(timeout 1 cat "$f" 2>/dev/null | tr '\n' ' ' | cut -c1-150)" > /dev/kmsg; done
 +  # what the power goes to: the GPU's and the processor's clocks, and the busiest programs of one second (percent of one core)
 +  echo "q3s-power: GPU $(cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null) at $(($(cat /sys/class/kgsl/kgsl-3d0/gpuclk 2>/dev/null || echo 0) / 1000000)) MHz, processor $(cat /sys/devices/system/cpu/cpufreq/policy*/scaling_cur_freq 2>/dev/null | awk '{ printf "%d ", $1 / 1000 }')MHz,$(top -b -n 2 -d 1 -w 200 2>/dev/null | awk '/^ *PID/ { n++; k = 0; next } n == 2 && k++ < 7 { printf " %s %s", $12, $9 }')" > /dev/kmsg
 +  for z in /sys/class/thermal/thermal_zone*; do case $(cat $z/type) in sys-therm-0|chg-usr|soc-usr) echo "q3s-power: $(cat $z/type) $(cat $z/temp 2>/dev/null)" > /dev/kmsg ;; esac; done
@@ -1435,7 +1524,7 @@ index 628410b..90bd962 100644
  for p in /sys/devices/system/cpu/cpufreq/policy*; do echo schedutil > $p/scaling_governor; done   # it starts at full speed, always
  
  # Wi-Fi and Bluetooth are one chip. It starts with Bluetooth's half powered, and then the router does not confirm any of Wi-Fi's
-@@ -29,7 +76,7 @@ i=0; until nmcli -t -f DEVICE,STATE dev 2>/dev/null | grep -q '^wlan0:connected'
+@@ -29,7 +77,7 @@ i=0; until nmcli -t -f DEVICE,STATE dev 2>/dev/null | grep -q '^wlan0:connected'
  
  # What a PC's USB port gives; the charger starts at 100 mA. The ADSP makes this file, 17 s after the start. A wall charger agrees on more.
  u=/sys/class/power_supply/usb
@@ -1643,7 +1732,7 @@ index 448c6bf..6fbd519 100644
    for s in 30 60; do [ $((SECONDS-T0)) -lt $s ] || [ -d $O/${s}s ] || snapshot ${s}s; done
  done
 diff --git a/quest3s/remote.py b/quest3s/remote.py
-index 1d9226d..2b8fb49 100644
+index 1d9226d..7c556ba 100644
 --- a/quest3s/remote.py
 +++ b/quest3s/remote.py
 @@ -3,6 +3,7 @@
@@ -1669,7 +1758,7 @@ index 1d9226d..2b8fb49 100644
 +ACTIONS = {'vr': ['/usr/bin/q3svr', 'toggle'], 'centre': ['/bin/sh', '-c', '/usr/bin/q3sheadtrack recenter; ! systemctl is-active -q q3s-meta || touch /run/q2metarecenter'],   # the buttons below the picture (Quest 3)
 +           'tracking': ['systemd-run', '--collect', '--unit', 'q3s-trackingtest', '/opt/q3s/tracking', 'test'],
 +           'look': ['systemd-run', '--collect', '--unit', 'q3s-trackingtest', '/opt/q3s/tracking', 'look'],
-+           'eyes': ['/opt/q3s/room', 'eyes'], 'draw': ['/opt/q3s/room', 'draw']}
++           'eyes': ['/opt/q3s/room', 'eyes'], 'draw': ['/opt/q3s/room', 'draw'], 'tune': ['/opt/q3s/room', 'tune']}
 +
 +
 +class Pointer:
