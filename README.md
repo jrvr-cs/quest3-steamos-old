@@ -2,7 +2,7 @@
 
 An experimental port of Valve's Steam Frame SteamOS to the Quest 3 (`eureka`). The kernel and startup system are loaded with `fastboot boot`, and SteamOS's disk stays on the PC and reaches the headset over the USB cable. Nothing is flashed.
 
-> **Status, 2026-12-29: the SteamOS desktop works in the headset.** Steam shows in both the lenses and the PC window, drawn by the headset's GPU, and Wi-Fi connects. The first headset test found that the PC supplied USB power while the battery drained, the audio DSP started without registering a sound card, and the head tracker read no usable IMU samples. The fixes below still need a headset test. SteamVR, position tracking, controllers and cameras are not ported.
+> **Status, 2026-12-29: the SteamOS desktop works in the headset.** Steam shows in both the lenses and the PC window, drawn by the headset's GPU, and Wi-Fi connects. The first headset test found that the PC supplied USB power while the battery drained, the audio DSP started without registering a sound card, and the head tracker read no usable IMU samples. A later RAM boot confirmed that Eureka IMU samples now reach the tracker at roughly 800 Hz. The desktop mounting calibration and speaker playback still need a headset test. SteamVR, position tracking, controllers and cameras are not ported.
 
 ## What it does to the headset
 
@@ -47,7 +47,7 @@ The LED in the test: blue means the kernel started, green means USB is up, red m
 | Wi-Fi, Bluetooth | Wi-Fi connects and reaches the internet. Bluetooth starts; nothing paired with it yet |
 | Charging | The audio processor (ADSP) runs the charger. SteamOS requests up to 900 mA on an enumerated USB 3 standard port or 500 mA on USB 2, and leaves negotiated USB-C charging limits alone. A PC port can supply power while the battery still drains. SteamOS logs the USB power source and the fuel gauge status separately |
 | Speakers | The kernel audio fix needs rebuilt `parts`. Play audio after the desktop loads to test the headset speakers. Speaker playback is capped at 10% while thermal feedback is unavailable. Headphone socket and microphones: not ported |
-| Head rotation | The tracker decodes the Quest 3 SyncBoss driver headers. Calibrate before trying head rotation, see below. No position: leaning does nothing |
+| Head rotation | The tracker decodes the Quest 3 SyncBoss driver headers and its 22-byte IMU samples. Calibrate before trying head rotation, see below. No position: leaning does nothing |
 | SteamVR, controllers, cameras | Not ported. SteamVR is switched off |
 
 SteamOS restarts the headset into Quest OS after 60 minutes, when the cable is unplugged, or when the PC stops answering.
@@ -91,6 +91,7 @@ The `build` workflow compiles the kernel and packs `parts`. It has not been run 
 ## Credits
 
 - [Pubert-CS/quest2-steamos](https://github.com/Pubert-CS/quest2-steamos), based on [URFAVF3MBOY's original port](https://github.com/URFAVF3MBOY/quest2-steamos) (MIT). This project is a set of changes on top of its Quest 3S support. `tools/q3s_serve.py`, `tools/q3s_remote.py` and `tools/steamos_fetch.py` come from there.
+- [reframed-vr’s Quest 3 tracking notes](https://github.com/Producdevity/reframed-vr/blob/master/docs/quest3-tracking-protocol.md), for the Eureka IMU sample format and fallback gain values
 - [nicolas-riera/Quest1-SteamOS](https://github.com/nicolas-riera/Quest1-SteamOS) (MIT), for the idea of keeping everything in RAM
 - [Meta's kernel source](https://github.com/facebookincubator/oculus-linux-kernel) (GPL-2.0). `patches/kernel-newer-clang.patch` is GPL-2.0 too.
 

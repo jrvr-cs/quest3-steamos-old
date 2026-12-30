@@ -445,9 +445,18 @@ def test_head_calibration():
 def test_syncboss_fifo():
     tracker = installed("q3sheadtrack")
     parser = tracker[tracker.index("def syncboss_records("):tracker.index("def samples(")]
-    scope = {}
+    scope = {"QUEST3": True, "struct": struct}
     exec(parser, scope)
     decode = scope["syncboss_records"]
+    sample = scope["imu_sample"]
+    eureka = struct.pack("<Q7h", 1059872, 98, -4036, -500, -563, -51, -33, 864)
+    ts, accel, gyro = sample(eureka)
+    assert ts == 1059872 and accel == (98 / 4096, -4036 / 4096, -500 / 4096)
+    assert gyro == (-563 / 16.384, -51 / 16.384, -33 / 16.384)
+    assert sample(eureka[:-1]) is None
+    scope["QUEST3"] = False
+    assert sample(eureka) is None
+    assert sample(struct.pack("<Q7f", 123, 0, 1, 0, -2, 3, 4, 20)) == (123, (0, 1, 0), (-2, 3, 4))
     imu = struct.pack("<Q7f", 123456, 0, 1, 0, 0, 0, 0, 0)
     for version, length in ((2, 12), (3, 21)):
         header = bytes((version, length, 0)) + bytes(length - 3)
