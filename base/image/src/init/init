@@ -6554,22 +6554,22 @@ def serve(fd, info):
     try: ctypes.CDLL(None).mlockall(7)
     except Exception: pass
     import gc; gc.collect(); gc.freeze()
-    # Quest 3: SteamOS's own start video, from the user's SteamOS disk, before the loading picture (port/q3movie).  Half the panel's size,
-    # the display engine scales it up.  Off: /var/lib/q2/nostartmovie
+    # Quest 3: SteamOS's own start video, from the user's SteamOS disk, with its sound (port/q3movie).  The loading picture stays until
+    # the speakers are ready.  Off: /var/lib/q2/nostartmovie
     movie = None; movie_fbs = []
-    if quest3 and load and bar and scale_pair and not os.path.exists('/var/lib/q2/nostartmovie'):
+    if quest3 and load and bar and split and not os.path.exists('/var/lib/q2/nostartmovie'):
         try:
             import mmap as mmap_, re, runpy
             play_ = runpy.run_path('/opt/q3s/movie'); path_ = play_['choose']()
             if path_:
                 line_ = open('/proc/cmdline').read(); given_ = lambda n_, d_: float((re.findall(r'\b%s=([-0-9.]+)' % n_, line_) or [d_])[-1])
                 mapped_ = []
-                for _ in range(4):
-                    h_, p_, s_, f_ = mkfb(W // 2, H // 2); movie_fbs.append([h_, f_, -1])
+                for _ in range(3):
+                    h_, p_, s_, f_ = mkfb(W, H); movie_fbs.append([h_, f_, -1])
                     at_ = struct.unpack_from('<Q', ioctl(fd, IOWR(0xB3, 16), struct.pack('<IIQ', h_, 0, 0)), 8)[0]
                     mapped_.append((mmap_.mmap(fd, s_, offset=at_), f_))
-                atomic(fd, pair_req(scale_pair, movie_fbs[0][1], W // 2, H // 2), 0x0100)
-                movie = play_['Movie'](path_, mapped_, p_ // 4, H // 2, given_('quest3_shift', 144), given_('quest3_tilt', 21), 'steamos')
+                movie = play_['Movie'](path_, mapped_, p_, given_('quest3_shift', 144), given_('quest3_tilt', 21), 'steamos',
+                                      play_['Sound'](path_) if 'quest3_basic=1' not in line_ else None)
                 P('kmsd: start video %s' % path_)
             else: P('kmsd: no start video on this disk')
         except Exception as e:
@@ -6587,7 +6587,7 @@ def serve(fd, info):
         r_ = movie.step(time.monotonic())
         if movie.over: return movie_end(True)
         if r_:
-            try: atomic(fd, pair_req(scale_pair, r_[0], W // 2, H // 2), 0)
+            try: atomic(fd, pair_req(split, r_[0], W, H), 0)
             except OSError as e: P('kmsd: start video: %s' % e); return movie_end(True)
             movie.release(r_[1])
     def vr_commit(k, flags):

@@ -1537,8 +1537,8 @@ def test_start_video():
         for name in ("deck_suspend.webm", "bigpicture_startup.webm", "library.css"):
             (steam / name).touch()
         assert pick().endswith("bigpicture_startup.webm")
-        (steam / "frame_startup.webm").touch()
-        assert pick().endswith("frame_startup.webm")
+        (steam / "steamframe_startup_450x450.webm").touch()
+        assert pick().endswith("steamframe_startup_450x450.webm")
         (own / "deck_startup.webm").touch()
         assert pick() == str(own / "deck_startup.webm")
         Path(choice).write_text(str(steam / "bigpicture_startup.webm") + "\n")
@@ -1546,17 +1546,22 @@ def test_start_video():
         Path(choice).write_text("/gone.webm\n")
         assert pick() == str(own / "deck_startup.webm")
         found = space["search"]((folder,))
-        assert [Path(p).name for p in found] == ["bigpicture_startup.webm", "frame_startup.webm", "deck_startup.webm"], found
+        assert [Path(p).name for p in found] == ["bigpicture_startup.webm", "steamframe_startup_450x450.webm", "deck_startup.webm"], found
         if not shutil.which("ffmpeg"):
             return
         clip = folder + "/clip.webm"
         make = subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=red:s=640x400:r=30:d=0.5", "-c:v", "libvpx-vp9", clip])
         if make.returncode:
             return
-        wide, high = 2080, 1104
-        buffers = [(bytearray(wide * high * 4), k) for k in range(4)]
-        movie = space["Movie"](clip, buffers, wide, high, 144, 21.0)
-        end, seen, order = time.monotonic() + 60, 0, []
+        pitch, high = 4128 * 4 + 64, 2208
+        fresh = lambda: [(bytearray(pitch * high), k) for k in range(3)]
+        buffers = fresh()
+        voice = types.SimpleNamespace(ready=threading.Event(), go=threading.Event(), stop=threading.Event())
+        movie = space["Movie"](clip, buffers, pitch, 144, 21.0, sound=voice)
+        time.sleep(1)
+        assert movie.step(time.monotonic()) is None and not voice.go.is_set()
+        voice.ready.set()
+        end, order = time.monotonic() + 60, []
         while not movie.over and time.monotonic() < end:
             step = movie.step(time.monotonic())
             if step:
@@ -1566,15 +1571,17 @@ def test_start_video():
                 movie.release(step[1])
             else:
                 time.sleep(0.002)
-        assert movie.over and len(order) == 15 and movie.count == 15, order
+        assert movie.over and len(order) == 15 and voice.go.is_set(), order
         movie.close()
-        row = high // 2 * wide * 4
-        red = [x for x in range(2064) if picture[row + x * 4 + 2] > 200]
-        right, left = [x for x in red if x < 1032], [x for x in red if x >= 1032]
-        assert abs((right[0] + right[-1]) / 2 - (1032 - 516 + 72)) < 4 and abs((left[0] + left[-1]) / 2 - (1032 + 516 - 72)) < 4, (right[0], right[-1], left[0], left[-1])
-        early = space["Movie"](clip, [(bytearray(wide * high * 4), k) for k in range(4)], wide, high, 144, 21.0)
+        assert not voice.stop.is_set()
+        row = high // 2 * pitch
+        red = [x for x in range(4128) if picture[row + x * 4 + 2] > 200]
+        right, left = [x for x in red if x < 2064], [x for x in red if x >= 2064]
+        assert abs((right[0] + right[-1]) / 2 - (1032 + 144)) < 4 and abs((left[0] + left[-1]) / 2 - (2064 + 1032 - 144)) < 4, (right[0], right[-1], left[0], left[-1])
+        early = space["Movie"](clip, fresh(), pitch, 144, 21.0, sound=voice)
         early.close()
-        assert early.process.returncode is not None and not early.thread.is_alive()
+        assert early.process.returncode is not None and not early.thread.is_alive() and voice.stop.is_set()
+        assert space["shape"](clip) == (800, 500)
 
 
 def test_steamvr_stays():
