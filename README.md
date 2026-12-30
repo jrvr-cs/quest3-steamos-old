@@ -2,7 +2,7 @@
 
 An experimental port of Valve's Steam Frame SteamOS to the Quest 3 (`eureka`). The kernel and startup system are loaded with `fastboot boot`, and SteamOS's disk stays on the PC and reaches the headset over the USB cable. Nothing is flashed.
 
-> **Status:** SteamOS displays the desktop on the Quest 3 and in the PC window. Wi-Fi connects, the head tracker receives roughly 800 IMU samples per second, and head rotation and sound are confirmed on a headset. SteamVR runs at 90 pictures a second. Position tracking of the head and both controllers works with Meta's own tracker; how exact it feels is still being worked on.
+> **Status:** SteamOS displays the desktop on the Quest 3 and in the PC window. Wi-Fi connects, the head tracker receives roughly 800 IMU samples per second, and head rotation and sound are confirmed on a headset. SteamVR runs at 90 pictures a second. Position tracking of the head and both controllers works with Meta's own tracker and is confirmed on a headset. New and not tried on a headset yet: SteamVR starting by itself, the boundary, the headphone socket, louder speakers and the colour cameras.
 
 ## What it does to the headset
 
@@ -28,8 +28,8 @@ One exception the scripts cannot control: the Quest 3S port's notes say that hea
 | `2-get-firmware.bat` | Copies the GPU, Wi-Fi and Bluetooth firmware, and the files for charging, sound and position tracking, from your own headset (Quest OS has to be running) |
 | `3-boot-test.bat` | Starts a small test system from RAM. Saves a report in `logs` and shows an alignment screen: set the picture with the volume and power buttons. SteamOS uses those values too |
 | `4-get-steamos.bat` | Downloads SteamOS 0.5.12 from Valve's servers and checks it against Valve's checksum |
-| `5-boot-steamos.bat` | Starts SteamOS from RAM. Keep the window open: the disk is on the PC. `5-boot-steamos.bat --basic` leaves out charging, sound, head tracking and position tracking |
-| `6-window.bat` | Shows SteamOS's desktop in a window on the PC, with mouse and keyboard. Use it to join Wi-Fi. The buttons below the picture start SteamVR and the tracking test |
+| `5-boot-steamos.bat` | Starts SteamOS from RAM. Keep the window open: the disk is on the PC. SteamVR starts by itself; `5-boot-steamos.bat --desktop` stays on the desktop. `--basic` leaves out charging, sound, head tracking and position tracking |
+| `6-window.bat` | Shows SteamOS's desktop in a window on the PC, with mouse and keyboard. Use it to join Wi-Fi. The buttons below the picture start and stop SteamVR and the cameras, centre the view, draw the boundary and run the tests |
 
 Do step 3 before step 4: if the test system does not work, SteamOS will not either.
 
@@ -46,12 +46,16 @@ The LED in the test: blue means the kernel started, green means USB is up, red m
 | SteamOS desktop and Steam | Start. Steam's sign-in screen appears; nobody has signed in yet |
 | Wi-Fi, Bluetooth | Wi-Fi connects and reaches the internet. Bluetooth starts; nothing paired with it yet |
 | Charging | Works, but a PC port often gives less than SteamOS uses (about 9 W), and then the battery drains while plugged in. SteamOS shows "discharging" for that reason. A USB 2 port or cable is limited to 500 mA, USB 3 to 900 mA; a USB-C port with a C-to-C cable can give more. The window of `5-boot-steamos.bat` shows the battery once a minute |
-| Speakers | PipeWire uses the Quest 3 speakers by default. A fresh RAM boot registered the audio DSP service and accepted every buffer in a speaker playback test. Playback is capped at 10% while speaker thermal feedback is unavailable. The headphone socket and microphones are not ported |
+| Speakers | PipeWire uses the Quest 3 speakers by default. A fresh RAM boot registered the audio DSP service and accepted every buffer in a speaker playback test. The speakers' temperature cannot be read here, so a limiter (`src/android/loud.h`) keeps peaks at 25% and the average over about 2 seconds at 10% of full level, and lifts quiet sounds |
+| Headphone socket | Written, not tried yet: sound moves to it when something is plugged in, at half of full level |
+| Microphones | Not possible for now. Their power switch belongs to a program in the chip's protected area that only starts under Quest OS |
 | Head rotation | Works on the desktop and feeds SteamVR. Calibrate it once, see below. No position: leaning does nothing |
-| SteamVR | Runs on the headset at 90 Hz. Starts by hand, with position tracking once its test has passed, otherwise with head rotation only. The distance between the eyes follows the lens wheel when SteamVR starts. The lens correction is the desktop's (compared: at most 0.0002 apart in tangent) |
+| SteamVR | Runs on the headset at 90 Hz. Starts by itself, with position tracking once its test has passed, otherwise with head rotation only. The distance between the eyes follows the lens wheel when SteamVR starts. The lens correction is the desktop's (compared: at most 0.0002 apart in tangent) |
 | Controllers | Buttons work, and both are tracked |
-| Position tracking, tracking cameras | Works in the first test: about 800 head positions a second, 2 ms old, all four tracking cameras deliver. Meta's position is the point between the eyes, unlike on some Quest 2 versions, so nothing is added to it |
-| Colour cameras, depth sensor | Not ported |
+| Position tracking, tracking cameras | Works: about 800 head positions a second, 2 ms old, all four tracking cameras deliver. Meta's position is the point between the eyes, unlike on some Quest 2 versions, so nothing is added to it. It starts together with SteamOS and starts again by itself, up to three times, if it stops |
+| Boundary | Written, not tried yet: 2 x 2 m around you, or the edge that you draw. It does not know walls or furniture |
+| Colour cameras | Written, not tried yet: a view of the room in SteamVR. The 3S port suspects them of sudden restarts, so they are off until you switch them on |
+| Depth sensor | Not ported |
 
 SteamOS restarts the headset into Quest OS after 3 hours, when the cable is unplugged, or when the PC stops answering.
 
@@ -63,7 +67,7 @@ The kernel refuses every firmware update of the motion chip, the cameras' FPGA a
 
 ### SteamVR
 
-Calibrate the head rotation first. Then press **SteamVR on / off** in the PC window. While SteamVR runs, that window's mouse aims a controller in VR: left button is the trigger, right button B, wheel the thumbstick, Esc the menu. Press the button again to stop. If the picture stays black, press it again too; the desktop comes back.
+It starts by itself with `5-boot-steamos.bat`. **SteamVR on / off** in the PC window stops it and starts it again. Without position tracking, calibrate the head rotation first. While SteamVR runs, that window's mouse aims a controller in VR: left button is the trigger, right button B, wheel the thumbstick, Esc the menu. Press the button again to stop. If the picture stays black, press it again too; the desktop comes back.
 
 `/var/lib/q3s/panelscale` is the size of SteamVR's picture in percent (80), `/var/lib/q3s/vrwidth` the width rendered per eye (1760).
 
@@ -72,6 +76,21 @@ Calibrate the head rotation first. Then press **SteamVR on / off** in the PC win
 `2-get-firmware.bat` copies Meta's tracking program, its libraries and this headset's calibration to `extras/tracking.tar`. **Test position tracking** in the PC window then sends them to SteamOS, loads the camera drivers and runs the program for 75 seconds. The result appears in the window of `5-boot-steamos.bat`, and a report is saved in `logs`. If the test finds a head position, SteamVR uses it from then on; delete `/var/lib/q3s/metatracking` to go back to rotation only.
 
 Firmware updates are blocked three times during this: the kernel refuses the commands, a guard library in Meta's programs refuses them too, and no firmware image for the motion chip, the cameras' FPGA or the controllers is copied. Any sign of an update in the logs stops everything.
+
+### Boundary
+
+SteamVR shows walls when you come near the edge of a 2 x 2 m square around the place where you were when it started. The square knows nothing about your room. To set the real edge, press **Draw the boundary** in the PC window while SteamVR runs, then in the headset:
+
+1. Put the right controller on the floor and squeeze its side button. It vibrates.
+2. Hold the side button, walk along the edge of the free space, and let go. It vibrates longer when the boundary is set.
+
+It has to be drawn again after every start of SteamOS, and after position tracking had to start again. The number in `/var/lib/q3s/area` is the size of the square in metres; 0 switches it off.
+
+### Colour cameras
+
+Press both thumbsticks in for a second, or **Cameras on / off** in the PC window, to see the room in SteamVR; the same again switches it off. The pictures are straightened with this headset's own lens calibration and are right at a distance of 1.5 m; nearer things look slightly off.
+
+**Test the cameras** saves a report with one picture of your room in `logs` on the PC.
 
 ### Lens correction
 

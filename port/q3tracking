@@ -6,7 +6,7 @@ DRIVERS="camcc-anorak videocc-anorak cdsp-loader qsee_ipc_irq_bridge ipclite syn
 say() { echo "q3s-tracking: $*" > /dev/kmsg; echo "$*"; }
 
 programs() {
-	[ ! -d $H/tracker ] || [ ! -f $H/meta/q2/paths ] || { cp -r $H/tracker/. $H/meta/ && chmod -R a+rX $H/meta && chmod 755 $H/meta/q2metapose $H/meta/q2/q2*; }
+	[ ! -d $H/tracker ] || [ ! -f $H/meta/q2/paths ] || { cp -r $H/tracker/. $H/meta/ && chmod -R a+rX $H/meta && chmod 755 $H/meta/q2metapose $H/meta/q3eyesmap $H/meta/q2/q[23]*; }
 }
 
 drivers() {
@@ -62,13 +62,67 @@ PY
 }
 
 works() {
-	grep -Eq 'new states/5s [1-9]' $LOGS/metapose.txt 2>/dev/null
+	grep -aE 'new states/5s|no valid head state' $LOGS/metapose.txt 2>/dev/null | tail -n 1 | grep -q 'new states/5s [1-9]'
+}
+
+live() {
+	local tries=0 began worked quiet i
+	[ -e /var/lib/q3s/metatracking ] || { say "rotation only: 'Test position tracking' turns position tracking on"; return; }
+	exec 9> $RUN/tracking.lock
+	flock -w 5 9 || { say "something else uses the cameras"; return; }
+	programs
+	for i in {1..40}; do grep -qx running /sys/class/remoteproc/remoteproc0/state 2>/dev/null && break; sleep 1; done
+	while :; do
+		began=$SECONDS worked= quiet=0
+		rm -f $LOGS/metapose.txt
+		systemctl stop q3s-motion
+		drivers || { systemctl start q3s-motion; return 1; }
+		say "position tracking is starting"
+		systemctl reset-failed q3s-meta 2>/dev/null
+		bash $H/meta/island-inner.sh live 9>&- < /dev/null > /dev/null 2>&1
+		while sleep 2; systemctl is-active -q q3s-meta; do
+			if works; then
+				[ -n "$worked" ] || say "position tracking works after $((SECONDS-began)) s"
+				worked=1 quiet=0
+			elif [ -n "$worked" ] || [ $((SECONDS-began)) -gt 90 ]; then
+				quiet=$((quiet+1))
+				[ $quiet -lt 10 ] || { say "no new head positions for 20 s"; systemctl stop q3s-meta; }
+			fi
+		done
+		[ $((SECONDS-began)) -lt 300 ] || tries=0
+		tries=$((tries+1))
+		systemctl start q3s-motion
+		if [ $tries -gt 3 ]; then say "position tracking stopped $tries times: rotation only now"; return 1; fi
+		say "position tracking stopped: $(tail -n 3 "$(ls -dt $LOGS/island-*/run.txt | head -n 1)" 2>/dev/null | tr '\n' ' ' | cut -c1-300). It starts again"
+		sleep 3
+	done
+}
+
+look() {
+	local was= d
+	systemctl is-active -q q3s-meta || { say "the colour cameras need position tracking, and it does not run"; return; }
+	[ ! -e $RUN/eyes.on ] || was=1
+	touch $RUN/eyes.on
+	say "colour cameras: look around for 15 seconds"
+	sleep 15
+	d=$(ls -dt $LOGS/island-* | head -n 1)
+	rm -rf $RUN/look; mkdir -p $RUN/look
+	python3 $H/meta/q3look $RUN/look/room.jpg > $RUN/look/picture.txt 2>&1
+	say "RESULT: $(tail -n 1 $RUN/look/picture.txt)"
+	[ -n "$was" ] || rm -f $RUN/eyes.on
+	sleep 3
+	cp $RUN/look/* "$d/"
+	journalctl -u q3s-view -b --no-pager > "$d/view.txt" 2>&1
+	say "sending the report to the PC"
+	report && say "done"
+	rm -f "$d/room.jpg"
 }
 
 try() {
 	exec 9> $RUN/tracking.lock
-	flock -n 9 || { say "the test is already running"; return; }
 	case $(cat /tmp/q3svr/state 2>/dev/null) in running|starting) say "stop SteamVR first"; return ;; esac
+	systemctl stop q3s-tracking
+	flock -w 5 9 || { say "the test is already running"; return; }
 	rm -f /var/lib/q3s/metatracking $LOGS/metapose.txt
 	say "getting Meta's files from the PC"
 	files 30 || return
@@ -87,6 +141,8 @@ try() {
 	systemctl start q3s-motion
 	say "sending the report to the PC"
 	report && say "done"
+	flock -u 9
+	[ ! -e /var/lib/q3s/metatracking ] || systemctl start q3s-tracking
 }
 
 case ${1:-} in
@@ -94,5 +150,8 @@ case ${1:-} in
 	rotation) systemctl "${2:-is-active}" q3s-motion ;;
 	files) files "${2:-30}" ;;
 	test) try ;;
-	*) echo "usage: tracking drivers|files|test|rotation start|stop"; exit 2 ;;
+	live) live ;;
+	start) [ ! -e /var/lib/q3s/metatracking ] || systemctl start q3s-tracking ;;
+	look) look ;;
+	*) echo "usage: tracking drivers|files|test|start|live|look|rotation start|stop"; exit 2 ;;
 esac

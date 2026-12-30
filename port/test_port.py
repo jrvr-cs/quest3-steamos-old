@@ -7,6 +7,7 @@ import math
 import mmap
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -677,6 +678,249 @@ def test_lens_sensor():
         node.write_text("1200\n")
         run()
         assert Path(room, "r/q2/props").read_text().splitlines()[-2] == f"ro.iad.sysfs_nodes={node}"
+
+
+def program(name):
+    module = types.ModuleType(name)
+    exec(compile((PROJECT / "port" / name).read_text(), name, "exec"), module.__dict__)
+    return module
+
+
+def pose(run, head, hand=None, frame=(1.0, 0.0, 0.0, 0.0, 0.0), now=None):
+    now = now or time.monotonic()
+    data = bytearray(512)
+    struct.pack_into("<I", data, 0, 2)
+    struct.pack_into("<4d", data, 8, 1, 0, 0, 0)
+    struct.pack_into("<3d", data, 72, *head)
+    data[96:100] = b"META"
+    struct.pack_into("<Id", data, 100, run, now)
+    data[192:196] = b"FRAM"
+    struct.pack_into("<5d", data, 200, *frame)
+    if hand:
+        data[384:388] = b"MCTL"
+        struct.pack_into("<d", data, 392, now)
+        struct.pack_into("<3d", data, 384 + 48, *hand)
+    return bytes(data)
+
+
+def buttons(grip=0.0, sticks=0):
+    data = bytearray(264)
+    for hand in (0, 1):
+        struct.pack_into("<16d", data, 8 + 128 * hand, 1, 1, 0, 0, 0, 0, 0, 0, 0, grip if hand else 0, 0, 0, 4 if sticks > hand else 0, 0, 90, 0)
+    return bytes(data)
+
+
+def test_boundary():
+    q3room = program("q3room")
+    said, files, buzzes = [], {}, []
+    room = q3room.Room(said.append, lambda seconds, hand=1: buzzes.append(seconds), files.__setitem__)
+    now = time.monotonic()
+    step = [now]
+
+    def see(run, head, hand=None, frame=(1.0, 0.0, 0.0, 0.0, 0.0), grip=0.0, size=2.0):
+        step[0] += 0.02
+        room.look(q3room.Look(pose(run, head, hand, frame, step[0]), buttons(grip), step[0]), step[0], size)
+
+    corners = lambda: [int(v) for v in files[q3room.AREA].split()]
+    see(5, (0.5, 1.6, -0.25))
+    assert corners() == [2000, 2000, -500, -1250, -500, 750, 1500, 750, 1500, -1250]
+    turn = math.sqrt(0.5), math.sqrt(0.5)
+    see(6, (0, 1.6, 0), frame=(*turn, 0.25, 0.0, 0.5))
+    c, s = 0.0, 1.0
+    want = []
+    for x, z in ((-0.5, -1.25), (-0.5, 0.75), (1.5, 0.75), (1.5, -1.25)):
+        want += [c * x + s * z + 0.25, c * z - s * x + 0.5]
+    assert all(abs(a - b * 1000) <= 1 for a, b in zip(corners()[2:], want)), corners()
+
+    room.begin(step[0])
+    see(7, (0, 1.6, 0), (0.2, 0.33, 0.1))
+    see(8, (0, 1.6, 0), (0.2, 0.33, 0.1), grip=1.0)
+    assert float(files[q3room.FLOOR]) == 0.3 and room.step == "edge"
+    path = [(-1.5 + i / 20, -1.0) for i in range(60)] + [(1.5, -1.0 + i / 20) for i in range(40)] + [(1.5 - i / 20, 1.0) for i in range(60)] + [(-1.5, 1.0 - i / 20) for i in range(40)]
+    see(9, (0, 1.6, 0), (path[0][0], 1.0, path[0][1]))
+    for n, (x, z) in enumerate(path):
+        see(10 + n, (0, 1.6, 0), (x, 1.0, z), grip=1.0)
+    see(900, (0, 1.6, 0), (path[-1][0], 1.0, path[-1][1]))
+    drawn = corners()
+    ring = [(drawn[i] / 1000, drawn[i + 1] / 1000) for i in range(2, len(drawn), 2)]
+    assert room.step is None and 4 <= len(ring) <= 24 and abs(q3room.area(ring) - 6.0) < 0.25, ring
+    assert 2400 <= drawn[0] <= 3000 and 1600 <= drawn[1] <= 2000, drawn[:2]
+    assert len(buzzes) > 10
+
+    room.begin(step[0])
+    see(901, (0, 1.6, 0), (0, 0.03, 0))
+    see(902, (0, 1.6, 0), (0, 0.03, 0), grip=1.0)
+    see(903, (0, 1.6, 0), (0, 1, 0))
+    for x in range(6):
+        see(904 + x, (0, 1.6, 0), (x / 10, 1, 0), grip=1.0)
+    see(950, (0, 1.6, 0), (0.5, 1, 0))
+    assert room.step == "edge" and "draw it again" in said[-1] and corners() == drawn
+    step[0] += 200
+    see(951, (0, 1.6, 0), (0, 1, 0))
+    assert room.step is None and "the old one stays" in said[-1] and corners() == drawn
+    see(3, (0, 1.6, 0))
+    assert corners()[:2] == [2000, 2000] and any("once more" in t for t in said)
+    see(2, (0, 1.6, 0), size=0.0)
+    assert room.ring is None
+
+    pressed = lambda n, t: room.toggle(q3room.Look(None, buttons(sticks=n), t), t)
+    assert not pressed(2, 10.0) and not pressed(2, 10.5) and pressed(2, 10.9) and not pressed(2, 12.0)
+    assert not pressed(0, 12.1) and not pressed(1, 12.2) and not pressed(1, 14.0) and not pressed(2, 14.1) and pressed(2, 15.0)
+
+
+def camera_calibration():
+    tilt = math.radians(-11)
+    c, s = math.cos(tilt), math.sin(tilt)
+    cameras = []
+    for number, x in (("4", -0.03), ("5", 0.03)):
+        cameras.append({"Id": number, "ImageSize": [2328, 1748], "Projection": {"Coefficients": [1050.0, 1160.0, 875.0]},
+                        "Distortion": {"Model": "Fisheye62", "Coefficients": [-0.25, 0.45, -0.9, 0.95, -0.5, 0.11, 0.0, 0.0]},
+                        "DeviceFromCamera": [1, 0, 0, x, 0, -c, s, -0.02, 0, -s, -c, -0.06, 0, 0, 0, 1]})
+    return {"CameraCalibration": cameras}
+
+
+def test_camera_view():
+    q3eyesmap, q3view, q3look = program("q3eyesmap"), program("q3view"), program("q3look")
+    calibration = camera_calibration()
+    data = q3eyesmap.build(calibration)
+    magic, w, h, gw, gh, sw, sh, left, right = struct.unpack_from("<9I", data)
+    assert (w % 16, h % 16, gw, gh, sw, sh, left, right) == (0, 0, w // 16 + 1, h // 16 + 1, 2328, 1748, 4, 5) and len(data) == 36 + gw * gh * 16
+    assert magic == q3view.MAGIC == q3look.MAGIC == int(re.search(r"#define MAGIC (\w+)", (PROJECT / "src/android/q3eyes.c").read_text())[1], 16)
+    assert abs(q3view.WIDTH - (q3eyesmap.RIGHT - q3eyesmap.LEFT)) < 1e-9 and abs(q3view.CENTRE[1] - (q3eyesmap.TOP - h * q3eyesmap.SCALE / 2)) < 1e-6
+    assert q3view.CENTRE[2] == -q3eyesmap.DISTANCE and q3eyesmap.LEFT == -q3eyesmap.RIGHT
+    for camera, x in zip(calibration["CameraCalibration"], (-0.03, 0.03)):
+        ahead = q3eyesmap.project(camera, (x, -0.02 - 5 * math.tan(math.radians(11)), -0.06 - 5))
+        assert math.dist(ahead, (1160, 875)) < 0.01, ahead
+        up, aside = q3eyesmap.project(camera, (x, 1, -3)), q3eyesmap.project(camera, (x + 1, 0, -3))
+        assert up[1] < ahead[1] - 100 and aside[0] > ahead[0] + 100
+    m = q3view.placed((1, 0, 0, 0), (1, 2, 3))
+    assert [round(v, 3) for v in m] == [1, 0, 0, 1, 0, 1, 0, round(2 + q3view.CENTRE[1], 3), 0, 0, 1, 1.5]
+    m = q3view.placed((math.sqrt(0.5), 0, math.sqrt(0.5), 0), (0, 0, 0))
+    assert abs(m[3] + 1.5) < 1e-6 and abs(m[11]) < 1e-6
+
+    with tempfile.TemporaryDirectory() as room:
+        path = f"{room}/eyes"
+        w, h, now = 64, 32, time.monotonic()
+        head = bytearray(4096)
+        struct.pack_into("<6I", head, 0, q3view.MAGIC, w, h, 3, 1, 7)
+        struct.pack_into("<3d", head, 32, 0, now, 0)
+        Path(path).write_bytes(head + bytes(w * h * 4) + bytes(range(256)) * (w * h * 4 // 256) + bytes(w * h * 4))
+        pictures = q3view.Pictures(path)
+        assert pictures.next() == (w, h, 4096 + w * h * 4, now) and pictures.next() is None
+        found = q3look.newest(path)
+        assert found[:3] == (w, h, 7) and found[4][:256] == bytes(range(256)) and q3look.judge(w, h, found[4])[0] > 50
+        Path(f"{room}/pose").write_bytes(pose(3, (0.1, 1.5, 0.2), now=now).ljust(4096, b"\0"))
+        poses = q3view.Poses(f"{room}/pose")
+        poses.note()
+        assert poses.at(now) == ((1, 0, 0, 0), (0.1, 1.5, 0.2))
+        poses.map.close()
+        pictures.close()
+    source = (PROJECT / "src/android/q3eyes.c").read_text()
+    assert "struct head { uint32_t magic, w, h, slots; volatile uint32_t newest, count; volatile int32_t pid; uint32_t pad; volatile double time[SLOTS]; }" in source
+
+
+def test_loudness():
+    if not shutil.which("clang"):
+        return
+    source = """
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "loud.h"
+int main(int argc, char **argv) {
+	static struct loud l; static short b[1920];
+	double level = atof(argv[1]), hz = atof(argv[2]), at = 0, sum = 0, top = 0;
+	for (int k = 0; k < 2000; k++) {
+		for (int i = 0; i < 960; i++, at += hz / 48000) { double v = sin(2 * M_PI * at); if (argc > 3) v = v > 0 ? 1 : -1; b[2 * i] = b[2 * i + 1] = level * v * 32767; }
+		loud(&l, b, 960);
+		for (int i = 0; i < 1920; i++) { double v = b[i] / 32767.0; if (fabs(v) > top) top = fabs(v); if (k >= 1750) sum += v * v; }
+	}
+	printf("%f %f", top, sqrt(sum / (250 * 1920)));
+}
+"""
+    with tempfile.TemporaryDirectory() as room:
+        Path(room, "t.c").write_text(source)
+        subprocess.run(["clang", "-O2", "-I", str(PROJECT / "src/android"), "-o", f"{room}/t", f"{room}/t.c", "-lm"], check=True)
+        run = lambda *a: [float(v) for v in subprocess.run([f"{room}/t", *map(str, a)], capture_output=True, text=True, check=True).stdout.split()]
+        for loudest in ((1, 1000), (1, 400, "square"), (1, 50)):
+            top, average = run(*loudest)
+            assert top <= 0.2501 and average <= 0.102, (loudest, top, average)
+        quiet = run(0.02, 1000)
+        assert 0.008 < quiet[1] < 0.0125, quiet
+
+
+def test_sound_output():
+    script = steamos_files()["etc/q3s-sound"][0].decode()
+    part = script[script.index("plugged() {"):script.index("while :; do ( in_android")]
+    with tempfile.TemporaryDirectory() as room:
+        Path(room, "bin").mkdir()
+        for name, text in (("amixer", f"#!/bin/sh\ngrep -q on {room}/jack && echo '  : values=on' || echo '  : values=off'\n"), ("tee", "#!/bin/sh\ncat > $1\n"), ("pkill", f"#!/bin/sh\ntouch {room}/changed\n")):
+            Path(room, "bin", name).write_text(text)
+            Path(room, "bin", name).chmod(0o755)
+        Path(room, "jack").write_text("off")
+        os.mkfifo(f"{room}/pipe")
+        part = part.replace("/opt/q3s/quest3", room).replace("/var/log/q3s/sound.log", f"{room}/sound.log").replace("sleep 1", "sleep 0.1").replace("sleep 3", "sleep 0.1")
+        player = f"""
+L() {{ echo "$*" >> {room}/said; }}
+P={room}/pipe
+in_android() {{
+	echo "$2" >> {room}/played
+	[ "$2" = speakers ] || {{ echo "agm_session_open: -22"; return 1; }}
+	rm -f {room}/changed; n=0
+	while [ ! -e {room}/changed ] && [ $n -lt 100 ]; do sleep 0.05; n=$((n+1)); done
+	echo "0 of 0 buffers refused"
+}}
+"""
+        run = subprocess.Popen(["sh", "-c", player + part], env={**os.environ, "PATH": f"{room}/bin:{os.environ['PATH']}"}, start_new_session=True)
+        keep = os.open(f"{room}/pipe", os.O_RDWR)
+        try:
+            time.sleep(0.6)
+            Path(room, "jack").write_text("on")
+            time.sleep(1.5)
+            Path(room, "jack").write_text("off")
+            time.sleep(1.0)
+        finally:
+            os.killpg(run.pid, 9)
+            run.wait()
+            os.close(keep)
+        played, said = Path(room, "played").read_text().split(), Path(room, "said").read_text()
+        assert played[:3] == ["speakers", "headphones", "speakers"] and said.count("sound goes to the speakers") == 2 and "sound goes to the headphones" in said, (played, said)
+        assert "do not work yet" in said
+
+
+def test_tracking_caretaker():
+    script = (PROJECT / "port" / "q3tracking").read_text()
+    with tempfile.TemporaryDirectory() as room:
+        for folder in ("bin", "logs/island-1", "run", "home/meta", "lib"):
+            Path(room, folder).mkdir(parents=True)
+        Path(room, "logs/island-1/run.txt").write_text("12:00 tracking ENDED\n")
+        Path(room, "lib/metatracking").touch()
+        Path(room, "home/meta/island-inner.sh").write_text(f"echo start >> {room}/calls; echo 't+5s: newest state at 1, new states/5s 3950 (x' > {room}/logs/metapose.txt; echo 2 > {room}/alive\n")
+        Path(room, "bin/systemctl").write_text(f"""#!/bin/bash
+case "$*" in
+	"is-active -q q3s-meta") n=$(cat {room}/alive); echo $((n-1)) > {room}/alive; [ $n -gt 0 ] ;;
+	*) echo "$*" >> {room}/calls ;;
+esac
+""")
+        Path(room, "bin/systemctl").chmod(0o755)
+        text = script.replace("/var/lib/q3s", f"{room}/lib").replace("/var/log/q3s", f"{room}/logs").replace("/run/q3s", f"{room}/run").replace("H=/opt/q3s", f"H={room}/home").replace("/dev/kmsg", "/dev/null")
+        text = text.replace("{1..40}", "{1..1}").replace("sleep 1;", ":;").replace("sleep 2;", ":;").replace("sleep 3", ":").replace("case ${1:-} in", "drivers() { :; }\ncase ${1:-} in")
+        Path(room, "tracking").write_text(text)
+        out = subprocess.run(["bash", f"{room}/tracking", "live"], env={**os.environ, "PATH": f"{room}/bin:{os.environ['PATH']}"}, capture_output=True, text=True, timeout=30)
+        calls = Path(room, "calls").read_text().splitlines()
+        assert calls.count("start") == 4 and calls.count("stop q3s-motion") == 4 and calls[-1] == "start q3s-motion" and "rotation only now" in out.stdout, (calls, out)
+        assert "position tracking works after" in out.stdout and "tracking ENDED" in out.stdout
+        Path(room, "lib/metatracking").unlink()
+        assert "Test position tracking" in subprocess.run(["bash", f"{room}/tracking", "live"], capture_output=True, text=True, timeout=30).stdout
+
+
+def test_direct_start():
+    with tempfile.TemporaryDirectory() as d:
+        assert "q3s_vrauto" not in make_image.COMMAND["steamos"]
+        root = steamos_files()["etc/q3s"][0].decode()
+        for name in ("tracking", "room", "view"):
+            assert f"$W/q3s-{name}.service" in root and f"../q3s-{name}.service" in root and f"$W/*.wants/q3s-{name}.service" in root
+        assert ": > q3sloaded" in root
 
 
 if __name__ == "__main__":

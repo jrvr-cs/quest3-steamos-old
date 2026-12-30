@@ -148,6 +148,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("kind", choices=("console", "steamos"))
     ap.add_argument("--basic", action="store_true", help="leave out charging, sound and head tracking")
+    ap.add_argument("--desktop", action="store_true", help="start with the desktop instead of SteamVR")
     options = ap.parse_args()
     kind = options.kind
     if kind == "steamos" and not (ROOT / "steamos" / "disk.img").is_file():
@@ -159,7 +160,7 @@ def main():
         print("No charging and no sound: run 2-get-firmware.bat again to copy their files from the headset.")
     if kind == "steamos" and not (ROOT / "extras" / "tracking.tar").is_file():
         print("No position tracking: run 2-get-firmware.bat again to copy its files from the headset.")
-    image = make_image.build(kind, options.basic)
+    image = make_image.build(kind, options.basic, options.desktop)
     size = make_image.check(image)
     serial = headset_in_fastboot(tool)
     verify(tool, serial, size)

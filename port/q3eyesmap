@@ -1,0 +1,59 @@
+#!/usr/bin/python3
+import array
+import json
+import math
+import struct
+import sys
+
+MAGIC = 0x59453351
+STEP = 16
+WIDTH, HEIGHT = 1536, 1264
+DISTANCE = 1.5
+LEFT, RIGHT, TOP = -2.1, 2.1, 1.35
+SCALE = (RIGHT - LEFT) / WIDTH
+CAMERAS = ("4", "5")
+
+
+def project(camera, point):
+    m = camera["DeviceFromCamera"]
+    d = [point[i] - m[4 * i + 3] for i in range(3)]
+    x, y, z = (sum(m[4 * i + j] * d[i] for i in range(3)) for j in range(3))
+    k = camera["Distortion"]["Coefficients"]
+    f, cx, cy = camera["Projection"]["Coefficients"]
+    r = math.hypot(x, y)
+    angle = math.atan2(r, z)
+    if angle > 1.1:
+        return None
+    a = angle * angle
+    grown = 1 + sum(k[i] * a ** (i + 1) for i in range(6))
+    s = grown * (angle / r if r > 1e-9 else 1 / z)
+    u, v = x * s, y * s
+    p = 2 * (u * k[6] + v * k[7])
+    q = u * u + v * v
+    return f * (u + p * u + q * k[6]) + cx, f * (v + p * v + q * k[7]) + cy
+
+
+def place(x, y):
+    return LEFT + (x + 0.5) * SCALE, TOP - (y + 0.5) * SCALE, -DISTANCE
+
+
+def build(calibration):
+    cameras = {str(c["Id"]): c for c in calibration["CameraCalibration"]}
+    pair = [cameras[n] for n in CAMERAS]
+    w, h = pair[0]["ImageSize"]
+    gw, gh = WIDTH // STEP + 1, HEIGHT // STEP + 1
+    grid = array.array("f")
+    for camera in pair:
+        for y in range(gh):
+            for x in range(gw):
+                at = project(camera, place(x * STEP, y * STEP))
+                inside = at and -40 < at[0] < w + 40 and -40 < at[1] < h + 40
+                grid.extend((max(at[0], 0.0), max(at[1], 0.0)) if inside else (-1.0, -1.0))
+    return struct.pack("<9I", MAGIC, WIDTH, HEIGHT, gw, gh, w, h, *map(int, CAMERAS)) + grid.tobytes()
+
+
+if __name__ == "__main__":
+    with open(sys.argv[1]) as f:
+        data = build(json.load(f))
+    with open(sys.argv[2], "wb") as f:
+        f.write(data)

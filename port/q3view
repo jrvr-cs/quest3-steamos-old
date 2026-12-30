@@ -1,0 +1,191 @@
+#!/usr/bin/python3 -u
+import collections
+import ctypes as c
+import glob
+import math
+import mmap
+import os
+import struct
+import subprocess
+import time
+
+EYES, POSE = "/dev/shm/q3eyes", "/dev/shm/q2pose"
+ICD = "/opt/q2gpu/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+MAGIC = 0x59453351
+HEAD = 4096
+KEY = b"quest3.room"
+WIDTH, CENTRE = 4.2, (0.0, 1.35 - 4.2 / 1536 * 1264 / 2, -1.5)
+SIDE_BY_SIDE = 1 << 10
+RAW_SPACE = 2
+u64, u32, ptr = c.c_uint64, c.c_uint32, c.c_void_p
+
+
+def turned(q, v):
+    w, x, y, z = q
+    tx, ty, tz = 2 * (y * v[2] - z * v[1]), 2 * (z * v[0] - x * v[2]), 2 * (x * v[1] - y * v[0])
+    return (v[0] + w * tx + y * tz - z * ty, v[1] + w * ty + z * tx - x * tz, v[2] + w * tz + x * ty - y * tx)
+
+
+def placed(q, p):
+    axes = [turned(q, a) for a in ((1, 0, 0), (0, 1, 0), (0, 0, 1))]
+    at = turned(q, CENTRE)
+    return [v for i in range(3) for v in (axes[0][i], axes[1][i], axes[2][i], p[i] + at[i])]
+
+
+class Poses:
+    def __init__(self, path=POSE):
+        self.path, self.map, self.kept = path, None, collections.deque(maxlen=200)
+
+    def note(self):
+        if self.map is None:
+            try:
+                with open(self.path, "rb") as f:
+                    self.map = mmap.mmap(f.fileno(), 4096, access=mmap.ACCESS_READ)
+            except (OSError, ValueError):
+                return
+        for _ in range(50):
+            a = self.map[:4]
+            data = self.map[:112]
+            if a == self.map[:4] and not a[0] & 1:
+                break
+        else:
+            return
+        if data[96:100] != b"META":
+            return
+        when, = struct.unpack_from("<d", data, 104)
+        if not self.kept or when > self.kept[-1][0]:
+            self.kept.append((when, struct.unpack_from("<4d", data, 8), struct.unpack_from("<3d", data, 72)))
+        elif when < self.kept[-1][0] - 1:
+            self.kept.clear()
+
+    def at(self, when):
+        if not self.kept or time.monotonic() - self.kept[-1][0] > 0.5:
+            return None
+        return min(self.kept, key=lambda p: abs(p[0] - when))[1:]
+
+
+class Pictures:
+    def __init__(self, path=EYES):
+        self.path, self.map, self.count, self.fresh = path, None, 0, 0.0
+
+    def close(self):
+        if self.map is not None:
+            self.map.close()
+            self.map = None
+
+    def next(self):
+        try:
+            if self.map is None:
+                with open(self.path, "rb") as f:
+                    if os.fstat(f.fileno()).st_size <= HEAD:
+                        return None
+                    self.map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY)
+            magic, w, h, slots, newest, count = struct.unpack_from("<6I", self.map, 0)
+        except (OSError, ValueError):
+            return None
+        if magic != MAGIC or not count or count == self.count or len(self.map) < HEAD + slots * w * h * 4:
+            return None
+        self.count, self.fresh = count, time.monotonic()
+        when, = struct.unpack_from("<d", self.map, 32 + newest * 8)
+        return w, h, HEAD + newest * w * h * 4, when
+
+
+class Overlay:
+    def __init__(self):
+        lib = c.CDLL("/opt/steamvr/bin/linuxarm64/libopenvr_api.so")
+        error = c.c_int()
+        lib.VR_InitInternal2(c.byref(error), 2, None)
+        if error.value:
+            raise RuntimeError(f"SteamVR says {error.value}")
+        lib.VR_GetGenericInterface.restype = ptr
+        self.lib = lib
+        address = lib.VR_GetGenericInterface(b"FnTable:IVROverlay_028", c.byref(error))
+        if not address:
+            raise RuntimeError("this SteamVR has another overlay interface")
+        table = c.cast(address, c.POINTER(ptr))
+        self.fn = lambda i, result, *args: c.CFUNCTYPE(result, *args)(table[i])
+        self.handle = u64()
+        self.check(self.fn(1, u32, c.c_char_p, c.c_char_p, ptr)(KEY, b"Room", c.byref(self.handle)))
+        self.check(self.fn(11, u32, u64, u32, c.c_bool)(self.handle, SIDE_BY_SIDE, True))
+        self.check(self.fn(22, u32, u64, c.c_float)(self.handle, WIDTH))
+        self.place = self.fn(33, u32, u64, u32, ptr)
+        self.follow = self.fn(35, u32, u64, u32, ptr)
+        self.show, self.hide = self.fn(43, u32, u64), self.fn(44, u32, u64)
+        self.texture = self.fn(60, u32, u64, ptr)
+        self.raw = self.fn(62, u32, u64, ptr, u32, u32, u32)
+        self.shown = False
+        os.environ.update(VK_ICD_FILENAMES=ICD, Q2VR_LAYER="1", Q2VR_LOGDIR="1", Q2VR_STATUS="0", Q2VR_EXTTRACE="0", Q2VR_EXTLINEAR="0")
+        c.CDLL("libvulkan.so.1", mode=c.RTLD_GLOBAL)
+        self.vulkan = c.CDLL(next(iter(glob.glob("/usr/lib/q*apps/lib*tex.so"))))
+        prefix = "q2tex" if hasattr(self.vulkan, "q2tex_init") else "q3stex"
+        self.create, self.update = getattr(self.vulkan, prefix + "_init"), getattr(self.vulkan, prefix + "_update")
+        self.create.argtypes, self.update.argtypes = (u32, u32, u32, ptr), (u32, ptr, u32)
+        self.image = None
+
+    @staticmethod
+    def check(result):
+        if result:
+            raise RuntimeError(f"overlay error {result}")
+
+    def draw(self, address, w, h, pose):
+        if self.image is None:
+            data = (u64 * 8)()
+            self.check(self.create(0, w, h, data))
+            self.image = data, (u64 * 2)(c.addressof(data), 2)
+        self.check(self.update(0, address, w * 4))
+        if pose:
+            self.check(self.place(self.handle, RAW_SPACE, (c.c_float * 12)(*placed(*pose))))
+        else:
+            self.check(self.follow(self.handle, 0, (c.c_float * 12)(1, 0, 0, CENTRE[0], 0, 1, 0, CENTRE[1], 0, 0, 1, CENTRE[2])))
+        self.check(self.texture(self.handle, self.image[1]))
+        if not self.shown:
+            self.check(self.show(self.handle))
+            self.shown = True
+
+    def clear(self):
+        if self.shown:
+            self.hide(self.handle)
+            self.shown = False
+
+
+def steamvr():
+    return subprocess.run(["pgrep", "-x", "vrcompositor"], stdout=subprocess.DEVNULL).returncode == 0
+
+
+def main():
+    pictures, poses, overlay = Pictures(), Poses(), None
+    looked = said = 0.0
+    drawn = 0
+    print("room view: waiting for the cameras")
+    while True:
+        now = time.monotonic()
+        if overlay and now - looked > 1:
+            looked = now
+            if not steamvr():
+                print("room view: SteamVR has stopped")
+                return
+        poses.note()
+        new = pictures.next()
+        if new:
+            w, h, at, when = new
+            if overlay is None:
+                if not steamvr():
+                    time.sleep(1)
+                    continue
+                overlay = Overlay()
+                print("room view: connected to SteamVR")
+            overlay.draw(c.addressof(c.c_char.from_buffer(pictures.map, at)), w, h, poses.at(when))
+            drawn += 1
+            if now - said > 5:
+                if said:
+                    print(f"room view: {drawn / (now - said):.0f} pictures/s, {(time.monotonic() - when) * 1000:.0f} ms old when shown")
+                drawn, said = 0, now
+        elif overlay and overlay.shown and now - pictures.fresh > 1:
+            overlay.clear()
+            drawn, said = 0, 0.0
+            print("room view: off")
+        time.sleep(0.004 if now - pictures.fresh < 2 else 0.25)
+
+
+if __name__ == "__main__":
+    main()

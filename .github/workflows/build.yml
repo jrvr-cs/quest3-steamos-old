@@ -48,7 +48,8 @@ jobs:
           aarch64-linux-gnu-gcc -O2 -static -o programs/q3serve src/q3serve.c
           aarch64-linux-gnu-gcc -D_GNU_SOURCE -O2 -static -o programs/q3nbd upstream/quest3s/q3nbd.c
           aarch64-linux-gnu-gcc -O2 -static -o programs/qscreen upstream/qscreen/qscreen.c -lm
-          sh src/android/build.sh upstream/quest3s/q3stone.c programs/q3stone
+          sh src/android/build.sh src/android/q3sound.c programs/q3stone
+          sh src/android/build.sh src/android/q3eyes.c programs/q3eyes
           git clone -q --depth 1 --branch "$VULKAN" https://github.com/KhronosGroup/Vulkan-Headers.git vulkan
           sh src/vr/build.sh upstream vulkan programs
           python3 -B upstream/tools/test_driver_load.py programs/driver_q2hmd.so

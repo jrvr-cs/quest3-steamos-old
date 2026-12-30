@@ -99,13 +99,14 @@ def main():
     island = a.upstream / "image" / "src" / "island"
     for name, data in (("island-inner.sh", retitle(text(a.upstream / "quest3s" / "island-inner.sh"))), ("q2logd.py", text(island / "q2logd.py")),
                        ("q2ctlinput.py", text(island / "q2ctlinput.py")), ("q2metapose", program("q2metapose")), ("q2/libq2island.so", program("libq2island.so")),
-                       ("q2/q2islandhost", program("q2islandhost")), ("q2/q2haptics", program("q2haptics"))):
+                       ("q2/q2islandhost", program("q2islandhost")), ("q2/q2haptics", program("q2haptics")), ("q2/q3eyes", program("q3eyes")),
+                       ("q3eyesmap", text(PROJECT / "port" / "q3eyesmap")), ("q3look", text(PROJECT / "port" / "q3look"))):
         system[f"etc/q3tracker/{name}"] = (data, 0o100755)
     system["etc/q3tracker"] = system["etc/q3tracker/q2"] = (b"", 0o40755)
     lost = [m for m in TRACKING if m not in have]
     if lost:
         sys.exit("this kernel lacks: " + " ".join(lost))
-    for name in ("q3extras", "q3headcal", "q3tracking"):
+    for name in ("q3extras", "q3headcal", "q3tracking", "q3room", "q3view"):
         system[f"etc/{name}"] = (text(PROJECT / "port" / name), 0o100755)
     system["etc/q3stone"] = (program("q3stone"), 0o100755)
     system["lib/modules/modules.load.late"] = (("\n".join(keep) + "\n").encode(), 0o100644)

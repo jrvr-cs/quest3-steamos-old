@@ -20,7 +20,8 @@ import q3s_serve
 
 SCALE = 2      # the pictures are half the size of the headset's desktop, 1832 x 1920
 AHEAD = 2      # pictures asked for in advance: one is made while the other is on the cable
-BUTTONS = (('SteamVR on / off', 'r vr'), ('Centre the view', 'r centre'), ('Calibrate head rotation', 'k'), ('Test position tracking', 'r tracking'))
+BUTTONS = (('SteamVR on / off', 'r vr'), ('Centre the view', 'r centre'), ('Calibrate head rotation', 'k'), ('Test position tracking', 'r tracking'),
+           ('Cameras on / off', 'r eyes'), ('Draw the boundary', 'r draw'), ('Test the cameras', 'r look'))
 
 
 def pictures(link):
@@ -49,7 +50,9 @@ class Remote:
         bar = tkinter.Frame(self.window)
         bar.pack(fill='x')
         for text, what in BUTTONS:
-            tkinter.Button(bar, text=text, takefocus=0, command=lambda w=what: self.send(w) if ' ' in w else self.hotkey(w)).pack(side='left', padx=4, pady=4)
+            button = tkinter.Button(bar, text=text, takefocus=0, command=lambda w=what: self.send(w) if ' ' in w else self.hotkey(w))
+            place = len(bar.grid_slaves())
+            button.grid(row=place // 4, column=place % 4, padx=4, pady=4, sticky='ew')
         self.new = self.picture = None
         self.drawn, self.shown = [], 0
         self.label.bind('<Motion>', lambda e: self.send(f'm {e.x * SCALE} {e.y * SCALE}'))

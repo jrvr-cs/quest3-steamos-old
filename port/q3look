@@ -1,0 +1,57 @@
+#!/usr/bin/python3
+import ctypes
+import struct
+import sys
+import time
+
+EYES = "/dev/shm/q3eyes"
+MAGIC = 0x59453351
+
+
+def newest(path=EYES):
+    with open(path, "rb") as f:
+        head = f.read(4096)
+        magic, w, h, slots, slot, count = struct.unpack_from("<6I", head)
+        if magic != MAGIC or not count or w * h > 8_000_000 or slot >= slots:
+            return None
+        age = time.monotonic() - struct.unpack_from("<d", head, 32 + 8 * slot)[0]
+        f.seek(4096 + slot * w * h * 4)
+        return w, h, count, age, f.read(w * h * 4)
+
+
+def judge(w, h, pixels):
+    sample = pixels[::4 * 97]
+    light = sum(sample) / max(len(sample), 1)
+    colour = sum(abs(pixels[i] - pixels[i + 2]) for i in range(0, len(pixels) - 4, 4 * 997)) / max(len(pixels) // (4 * 997), 1)
+    halves = []
+    for eye in range(2):
+        rows = [pixels[(y * w + x) * 4 + 1] for y in range(h // 4, 3 * h // 4, 37) for x in range(eye * w // 2 + w // 8, eye * w // 2 + 3 * w // 8, 41)]
+        halves.append(max(rows) - min(rows) > 12)
+    return light, colour, halves
+
+
+def jpeg(w, h, pixels, path):
+    lib = ctypes.CDLL("libturbojpeg.so.0")
+    lib.tjInitCompress.restype = ctypes.c_void_p
+    lib.tjBufSize.restype = ctypes.c_ulong
+    lib.tjCompress2.argtypes = (ctypes.c_void_p, ctypes.c_char_p, *[ctypes.c_int] * 4, ctypes.c_void_p, ctypes.c_void_p, *[ctypes.c_int] * 3)
+    out = ctypes.create_string_buffer(lib.tjBufSize(w, h, 2))
+    at, size = ctypes.c_void_p(ctypes.addressof(out)), ctypes.c_ulong(len(out))
+    if lib.tjCompress2(lib.tjInitCompress(), pixels, w, w * 4, h, 3, ctypes.byref(at), ctypes.byref(size), 2, 75, 1024):
+        raise OSError("no JPEG")
+    with open(path, "wb") as f:
+        f.write(out.raw[:size.value])
+
+
+if __name__ == "__main__":
+    picture = newest()
+    if not picture:
+        print("the colour cameras gave no picture")
+        sys.exit(1)
+    w, h, count, age, pixels = picture
+    light, colour, halves = judge(w, h, pixels)
+    try:
+        jpeg(w, h, pixels, sys.argv[1])
+    except OSError as e:
+        print(f"no JPEG: {e}")
+    print(f"{count} pictures, {w // 2} x {h} for each eye, brightness {light:.0f}, colour {colour:.0f}, left {'has' if halves[0] else 'LACKS'} content, right {'has' if halves[1] else 'LACKS'} content")
