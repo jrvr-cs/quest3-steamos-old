@@ -16,6 +16,6 @@ stub libc stdout printf puts putchar strtod poll read exit strcmp memset memcpy 
 stub libm sin fmin
 stub libdl dlopen dlsym dlerror
 stub liblog __android_log_set_logger __android_log_stderr_logger
-clang $flags -U_FORTIFY_SOURCE -fPIE -pie -I"$here/include" -I/usr/include -I/usr/include/x86_64-linux-gnu -Wl,-dynamic-linker,/system/bin/linker64 -Wl,-z,now -Wl,--hash-style=both \
+clang $flags -U_FORTIFY_SOURCE -fPIE -pie -I"$here/include" -isystem /usr/aarch64-linux-gnu/include -Wl,-dynamic-linker,/system/bin/linker64 -Wl,-z,now -Wl,--hash-style=both \
 	-o "$out" "$here/start.c" "$source" -L"$work" -lc -lm -ldl -llog
 rm -r "$work"
