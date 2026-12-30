@@ -193,7 +193,7 @@ def log_line(record):
     return b'[%12.6f] %s\n' % (int(head.split(b',')[2]) / 1e6, text)
 
 
-SHOWN = ((b'q3s-battery: ', 'battery'), (b'q3s-hardware: Bluetooth ', 'Bluetooth'), (b'Bluetooth: hci0: advertis', 'Bluetooth: advertis'), (b'q3s-tracking: ', 'tracking'), (b'q3s-room: ', 'room'), (b'q3s-sound: sound goes', 'sound: it goes'), (b'q3s-sound: the headphones', 'sound: the headphones'), (b'q3s-vr: SteamVR running', 'SteamVR is running'), (b'q3s-vrd: SteamVR stopped', 'SteamVR has stopped'))
+SHOWN = ((b'q3s-battery: ', 'battery'), (b'q3s-hardware: Bluetooth ', 'Bluetooth'), (b'q3s-game: ', 'game'), (b'Bluetooth: hci0: advertis', 'Bluetooth: advertis'), (b'q3s-tracking: ', 'tracking'), (b'q3s-room: ', 'room'), (b'q3s-sound: sound goes', 'sound: it goes'), (b'q3s-sound: the headphones', 'sound: the headphones'), (b'q3s-vr: SteamVR running', 'SteamVR is running'), (b'q3s-vrd: SteamVR stopped', 'SteamVR has stopped'))
 
 
 def save_log(link, path):

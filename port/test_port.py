@@ -1271,13 +1271,13 @@ def test_tracker_stays_in_memory():
         assert child.stdout.readline() == b"ready\n"
         hold = q3hold.Hold()
         hold.step([child.pid])
-        seen, size = len(hold.seen), hold.size
-        assert seen > 3
+        seen, size = len(hold.maps), hold.size
         if os.geteuid() == 0:
-            assert size > 1 << 20 and len(hold.threads) == 1, (seen, size, hold.threads)
+            assert seen > 3 and 1 << 20 < size < 40 << 20 and len(hold.threads) == 1, (seen, size, hold.threads)
             assert os.sched_getscheduler(int(next(iter(hold.threads)))) == os.SCHED_FIFO and os.sched_getscheduler(child.pid) == os.SCHED_OTHER
         hold.step([child.pid, 999999999])
-        assert (len(hold.seen), hold.size) == (seen, size)
+        assert len(hold.maps) == seen and size <= hold.size < size + (1 << 20)
+        assert list(q3hold.runs({1, 2, 3, 9, 30})) == [(1, 3), (9, 1), (30, 1)] and list(q3hold.runs({5, 8})) == [(5, 4)] and not list(q3hold.runs(set()))
         locked = int(re.search(r"VmLck:\s+(\d+)", Path("/proc/self/status").read_text())[1])
         assert locked >= size // 1024
     finally:
@@ -1328,6 +1328,38 @@ def test_game_report():
     assert "PROTON_LOG=+process" in steamos_files()["init.q3s"][0].decode("utf-8", "replace")
     assert "Q2VR_GAMELINEAR=0" in steamos_files()["init.q3s"][0].decode("utf-8", "replace") and b"/tmp/q3gamelinear" in steamos_files()["usr/share/q3svr/libq2vrdisplay.so"][0]
     assert "'game': ['systemd-run'" in steamos_files()["etc/q3s-remote"][0].decode()
+
+
+def test_game_speed():
+    files = steamos_files()
+    text = {n: files[n][0].decode("utf-8", "replace") for n in ("init.q3s", "etc/q3s", "etc/q3s-hardware")}
+    driver = [n for n in files if re.fullmatch(r"usr/share/q3svr/ntsync-\S+\.ko", n)]
+    assert len(driver) == 1 and b"vermagic=" + driver[0][len("usr/share/q3svr/ntsync-"):-3].encode() + b" " in files[driver[0]][0]
+    assert "cp /usr/share/q3svr/ntsync-$(uname -r).ko" in text["init.q3s"] and "ln -sf ../q3s-vraffinity.service" in text["etc/q3s"]
+    space = {"__name__": "places"}
+    real = os.path.exists
+    try:
+        os.path.exists = lambda p: p == "/opt/q3s/quest3" or real(p)
+        exec(compile(installed("q3svraffinity").split("if __name__ ==")[0], "places", "exec"), space)
+    finally:
+        os.path.exists = real
+    assert space["QUEST3"] and set(space["COMP"]) == {2, 3, 4, 5} == set(space["FAST"])
+    assert set(space["cpus"]("gpu", "steamwebhelper", True)) == {0, 1} and set(space["cpus"]("gpu", "steamwebhelper")) == set(range(6))
+    clean = installed("q3sshmclean")
+    space = {}
+    exec("import ctypes, os\nclass Idle:" + clean.split("\nclass Idle:", 1)[1].split("\nidle = Idle()", 1)[0], space)
+    child = subprocess.Popen([sys.executable, "-c", "import time; x = bytearray(b'a' * (60 << 20)); print('ready', flush=True); time.sleep(60); print(len(x))"], stdout=subprocess.PIPE)
+    try:
+        assert child.stdout.readline() == b"ready\n"
+        idle = space["Idle"]()
+        idle.PAGES = (Path(f"/proc/{child.pid}/comm").read_text().strip(),)
+        if os.geteuid() == 0:
+            assert str(child.pid) in [p for p, _, _ in idle.room("1")]
+        assert child.poll() is None
+    finally:
+        child.kill()
+        child.wait()
+    assert "lru_gen/enabled" in text["etc/q3s-hardware"] and "q3s-game: " in text["etc/q3s-hardware"]
 
 
 def test_direct_start():

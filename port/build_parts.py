@@ -7,7 +7,7 @@ from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent.parent
 LIMIT = 24_000_000
-NEVER = {"ufs_qcom.ko", "ufshcd-crypto-qti.ko", "pdfu_initiator.ko", "sensorlock.ko"}
+NEVER = {"ntsync.ko", "ufs_qcom.ko", "ufshcd-crypto-qti.ko", "pdfu_initiator.ko", "sensorlock.ko"}
 QUEST3_LATE = set("""slimbus.ko bq27xxx_battery.ko bq27xxx_battery_i2c.ko qti_cpufreq_cdev.ko qti_devfreq_cdev.ko qti_qmi_cdev.ko
 qti_userspace_cdev.ko cfg80211.ko pci-msm-drv.ko mhi.ko mhi_dev_dtr.ko mhi_dev_uci.ko qrtr-mhi.ko cnss_utils.ko cnss_plat_ipc_qmi_svc.ko
 cnss_nl.ko cnss_prealloc.ko wlan_firmware_service.ko memory_dump_v2.ko cnss2.ko btpower.ko bt_fm_slim.ko wlan.ko virtual_sensor.ko""".split())
@@ -85,6 +85,11 @@ def main():
     system = {n: (retitle(d), m) for n, d, m in pack.tools(port)}
     for n, d, m in pack.steamos(a.programs / "q3nbd"):
         system[n] = (d if n.endswith("modules.load.late") else retitle(d), m)
+    release = re.search(rb"Linux version (\S+)", kernel)[1].decode()
+    waits = [d for n, d, _ in drivers if n.endswith("/ntsync.ko")]
+    if not waits:
+        sys.exit("ntsync.ko is missing: kernel/ntsync has to be built with the kernel")
+    system[f"usr/share/q3svr/ntsync-{release}.ko"] = (waits[0], 0o100644)
     keep = [m for m in late if m in have and m in QUEST3_LATE]
     keep.insert(keep.index("cnss_utils.ko"), "sgm62110-regulator.ko")
     gone = [m for m in EXTRA if m not in have]

@@ -65,7 +65,8 @@ jobs:
       - name: Fetch clang r450784e
         run: |
           mkdir clang
-          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2022/clang-r450784e.tar.gz" | tar -xz -C clang
+          curl -fsSL --retry 6 --retry-delay 10 --retry-all-errors -o clang.tar.gz "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2022/clang-r450784e.tar.gz"
+          tar -xzf clang.tar.gz -C clang
 
       - name: Build the kernel and drivers
         working-directory: kernel-src
@@ -77,7 +78,10 @@ jobs:
           make $MAKEVARS O=../out olddefconfig
           grep '^CONFIG_' ../kernel/steamos.fragment | while read -r option; do grep -qxF "$option" ../out/.config || { echo "not set: $option"; exit 1; }; done
           make $MAKEVARS O=../out -j"$(nproc)" Image modules
+          make $MAKEVARS O=../out M="$GITHUB_WORKSPACE/upstream/kernel/ntsync" KCFLAGS="-fmacro-prefix-map=$GITHUB_WORKSPACE/=" modules
           make $MAKEVARS O=../out INSTALL_MOD_PATH=../modules INSTALL_MOD_STRIP=1 modules_install > /dev/null
+          mkdir -p ../modules/lib/modules/own
+          "$GITHUB_WORKSPACE/clang/bin/llvm-strip" --strip-debug -o ../modules/lib/modules/own/ntsync.ko ../upstream/kernel/ntsync/ntsync.ko
           rm -f ../modules/lib/modules/*/build ../modules/lib/modules/*/source
           tar -C ../modules -czf ../modules.tar.gz lib
 

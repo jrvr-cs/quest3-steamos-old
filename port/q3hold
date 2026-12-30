@@ -1,5 +1,7 @@
 #!/usr/bin/python3
+import array
 import ctypes
+import mmap
 import os
 import sys
 import time
@@ -10,7 +12,8 @@ libc.mmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_i
 libc.mlock.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
 READ, SHARED, FAILED = 1, 1, ctypes.c_void_p(-1).value
 FIRST, PRIORITY = "streamloop", 40
-MOST = 400 << 20
+MOST = 200 << 20
+PAGE = mmap.PAGESIZE
 
 
 def say(text):
@@ -21,24 +24,44 @@ def say(text):
         print(text, flush=True)
 
 
-def files(pid, proc="/proc"):
-    found = set()
+def used(pid, proc="/proc"):
+    found = {}
     try:
-        with open(f"{proc}/{pid}/maps") as f:
-            for line in f:
+        with open(f"{proc}/{pid}/maps") as maps, open(f"{proc}/{pid}/pagemap", "rb", buffering=0) as pages:
+            for line in maps:
                 part = line.split(None, 5)
-                if len(part) == 6 and part[4] != "0" and part[5].startswith("/") and not part[5].startswith(("/dev/", "/memfd:")) and "(deleted)" not in part[5]:
-                    found.add(part[5].rstrip("\n"))
-    except OSError:
+                if len(part) < 6 or part[4] == "0" or not part[5].startswith("/") or part[5].startswith(("/dev/", "/memfd:")) or "(deleted)" in part[5]:
+                    continue
+                start, end = (int(x, 16) for x in part[0].split("-"))
+                pages.seek(start // PAGE * 8)
+                data = array.array("Q", pages.read((end - start) // PAGE * 8))
+                first = int(part[2], 16) // PAGE
+                here = {first + n for n, entry in enumerate(data) if entry >> 63 and entry >> 61 & 1}
+                if here:
+                    found.setdefault(part[5].rstrip("\n"), set()).update(here)
+    except (OSError, ValueError):
         pass
     return found
 
 
+def runs(pages):
+    start = last = None
+    for page in sorted(pages):
+        if last is not None and page <= last + 4:
+            last = page
+            continue
+        if start is not None:
+            yield start, last - start + 1
+        start = last = page
+    if start is not None:
+        yield start, last - start + 1
+
+
 class Hold:
     def __init__(self, proc="/proc"):
-        self.proc, self.seen, self.size, self.threads = proc, set(), 0, set()
+        self.proc, self.maps, self.size, self.threads = proc, {}, 0, set()
 
-    def file(self, pid, name):
+    def file(self, pid, name, pages):
         for path in (name, f"{self.proc}/{pid}/root{name}"):
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
@@ -50,14 +73,22 @@ class Hold:
         try:
             info = os.fstat(fd)
             key = info.st_dev, info.st_ino
-            if key in self.seen or not info.st_size or self.size + info.st_size > MOST:
-                return
-            self.seen.add(key)
-            at = libc.mmap(None, info.st_size, READ, SHARED, fd, 0)
-            if at not in (None, FAILED) and libc.mlock(at, info.st_size) == 0:
-                self.size += info.st_size
+            if key not in self.maps:
+                at = libc.mmap(None, info.st_size, READ, SHARED, fd, 0) if info.st_size else None
+                self.maps[key] = None if at in (None, FAILED) else (at, set())
         finally:
             os.close(fd)
+        if not self.maps[key]:
+            return
+        at, held = self.maps[key]
+        most = -(-info.st_size // PAGE)
+        for start, count in runs(p for p in pages - held if p < most):
+            count = min(count, most - start)
+            if self.size + count * PAGE > MOST or libc.mlock(at + start * PAGE, count * PAGE):
+                continue
+            new = set(range(start, start + count)) - held
+            held |= new
+            self.size += len(new) * PAGE
 
     def first(self, pid):
         try:
@@ -77,8 +108,8 @@ class Hold:
 
     def step(self, pids):
         for pid in pids:
-            for name in sorted(files(pid, self.proc)):
-                self.file(pid, name)
+            for name, pages in used(pid, self.proc).items():
+                self.file(pid, name, pages)
             self.first(pid)
 
 
@@ -86,12 +117,16 @@ def main():
     hold, told, pids = Hold(), None, sys.argv[1:]
     begun = time.monotonic()
     while any(os.path.isdir(f"/proc/{p}") for p in pids):
-        hold.step(pids)
+        if time.monotonic() - begun > 20:
+            hold.step(pids)
+        else:
+            for pid in pids:
+                hold.first(pid)
         now = hold.size >> 20, len(hold.threads)
-        if now != told and time.monotonic() - begun > 15:
+        if now != told and time.monotonic() - begun > 60:
             told = now
-            say(f"{now[0]} MB of the tracker's files stay in memory, {now[1]} sensor threads go first")
-        time.sleep(5 if time.monotonic() - begun < 60 else 30)
+            say(f"{now[0]} MB of the tracker's program files stay in memory, {now[1]} sensor threads go first")
+        time.sleep(5 if time.monotonic() - begun < 90 else 60)
 
 
 if __name__ == "__main__":

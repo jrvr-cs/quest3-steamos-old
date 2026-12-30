@@ -293,10 +293,20 @@ index 063220d..3ec3c2d 100644
  		hmd = new Q2Hmd();
  		bool ok = g_host->TrackedDeviceAdded("Q2HMD-0001", TrackedDeviceClass_HMD, hmd);
 diff --git a/image/src/init/init b/image/src/init/init
-index c408488..fa22dd4 100644
+index c408488..c995126 100644
 --- a/image/src/init/init
 +++ b/image/src/init/init
-@@ -1433,7 +1433,7 @@ fi
+@@ -575,7 +575,8 @@ Q2FLATPAK_EOF
+     printf '# zram off (q2_zram=0)\n' > $NR/etc/systemd/zram-generator.conf
+   elif [ ! -e "$NR/var/lib/q2/nozramtune" ]; then
+     ZS=ram; [ -n "$ZP" ] && ZS="ram * $ZP / 100"
+-    printf '[zram0]\nzram-size = %s\ncompression-algorithm = zstd\nswap-priority = 100\nfs-type = swap\n' "$ZS" > $NR/etc/systemd/zram-generator.conf
++    ZC=zstd; [ ! -e /etc/quest3 ] || ZC=lz4   # Quest 3: with a game, the kernel spent nearly a whole core on zstd
++    printf '[zram0]\nzram-size = %s\ncompression-algorithm = %s\nswap-priority = 100\nfs-type = swap\n' "$ZS" "$ZC" > $NR/etc/systemd/zram-generator.conf
+     mkdir -p $NR/etc/sysctl.d
+     printf 'vm.swappiness = 100\nvm.page-cluster = 0\nvm.watermark_scale_factor = 100\n' > $NR/etc/sysctl.d/90-q2-memory.conf
+     # This kernel has an empty STATIC_USERMODEHELPER_PATH: core dumps never reach a helper.  With a limit above 0, a process
+@@ -1433,7 +1434,7 @@ fi
  pkill -x qscreen 2>/dev/null; pkill -CONT -x qscreen 2>/dev/null   # (it may wait under the boot logo) stop the kernel-log console; the desktop owns the display now
  rm -f /tmp/q2glenv.done
  echo "-m $MODE $BLITARGS $KMSARG -f $SWAP" > /tmp/q2blitargs
@@ -305,7 +315,7 @@ index c408488..fa22dd4 100644
  ( n=0; until pgrep -x q2blit >/dev/null || [ $n -ge 20 ]; do sleep 0.1; n=$((n+1)); done; setsid /usr/bin/q2display run >/dev/null 2>&1 < /dev/null & )   # GPU lens warp, CPU warp as fallback
  # keep the mouse and the display path responsive while Steam is busy: raise them, re-check every 20 s (blit/warp restart)
  ( while true; do [ "$(cat /tmp/q2vr/state 2>/dev/null)" = running ] || for p in $(pgrep -x Xvfb) $(pgrep -f 'q2input.p[y]') $(pgrep -f 'bin/q2gpuwar[p]') $(pgrep -x q2blit) $(pgrep -x openbox); do
-@@ -1458,6 +1458,7 @@ keys = """
+@@ -1458,6 +1459,7 @@ keys = """
      <keybind key="C-A-g"><action name="Execute"><command>sh -c 'q2steam toggle >/dev/null 2>&amp;1'</command></action></keybind>
      <keybind key="C-A-w"><action name="Execute"><command>sh -c 'q2display toggle >/dev/null 2>&amp;1'</command></action></keybind>
      <keybind key="C-A-c"><action name="Execute"><command>q2headtrack recenter</command></action></keybind>
@@ -313,7 +323,7 @@ index c408488..fa22dd4 100644
      <keybind key="C-A-r"><action name="Execute"><command>q2headtrack next</command></action></keybind>
      <keybind key="C-A-equal"><action name="Execute"><command>q2headtrack more</command></action></keybind>
      <keybind key="C-A-minus"><action name="Execute"><command>q2headtrack less</command></action></keybind>
-@@ -1855,6 +1856,8 @@ while [ \$k -lt 30 ]; do
+@@ -1855,6 +1857,8 @@ while [ \$k -lt 30 ]; do
    LAY=""; [ -n "\$VRA" ] && [ ! -e /var/lib/q2/nosteamlayer ] && LAY="Q2VR_LAYER=1 Q2VR_LOGDIR=1 Q2VR_STATUS=0 Q2VR_EXTTRACE=0 Q2VR_EXTLINEAR=\$( [ -e /var/lib/q2/extlinear ] && echo 1 || echo 0 )"
    # desk-439: a game's eye images are shared with SteamVR in the plain layout SteamVR uses (else: coloured lines)
    [ -n "\$LAY" ] && [ -e /var/lib/q2/nogamelinear ] && LAY="\$LAY Q2VR_GAMELINEAR=0"
@@ -322,7 +332,12 @@ index c408488..fa22dd4 100644
    # desk-439: VR games render in tiles (Beat Saber 39.5 -> 14.7 ms GPU per frame)
    [ -n "\$LAY" ] && [ -e /var/lib/q2/nogamegmem ] && LAY="\$LAY Q2VR_GAMEGMEM=0"
    # desk-293: Steam's GL->Vulkan panel hand-over gets real (emulated OPAQUE_FD) binary semaphores instead of glFinish()
-@@ -1930,6 +1933,8 @@ while [ \$k -lt 30 ]; do
+@@ -1926,10 +1930,12 @@ while [ \$k -lt 30 ]; do
+   # desk-305: the Frame's Steam command line and environment (RUNSTEAM.sh: -deckard -steamdeck -steamos3; games on CPUs
+   # 2-7, the Frame uses 0xf8 (desk-446: was 2-6, without the fastest core; q2vraffinity keeps the busiest threads on 4-7); Proton may use the OpenXR runtime inside its container).  Off: /var/lib/q2/noframeargs
+   FRA=""; if [ -n "\$VRA" ] && [ ! -e /var/lib/q2/noframeargs ]; then FRA="-deckard -steamdeck -steamos3"
+-    export STEAM_LAUNCH_WRAPPER_AFFINITY_LIST=0xfc STEAM_LAUNCH_WRAPPER_SCOPE=true PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 PRESSURE_VESSEL_IMPORT_OPENXR_1_LAYERS=1
++    export STEAM_LAUNCH_WRAPPER_AFFINITY_LIST=\$([ -e /opt/q3s/quest3 ] && echo 0x3f || echo 0xfc) STEAM_LAUNCH_WRAPPER_SCOPE=true PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 PRESSURE_VESSEL_IMPORT_OPENXR_1_LAYERS=1
    fi
    # desk-448: Proton starts Xalia (gamepad control for launcher windows, with a .NET of its own: 53 MB next to Beat Saber) with every game
    [ -e /var/lib/q2/xalia ] || export PROTON_USE_XALIA=0
@@ -331,7 +346,7 @@ index c408488..fa22dd4 100644
    # desk-318 (opt-in: touch /var/lib/q2/steamsentinel): SteamOS's gamescope session gives Steam two sentinel files; with them set,
    # Steam's power menu Shut Down / Restart write the file and the client exits (seen on another SteamOS port, not verified here).
    # The code after the exit below then runs systemctl poweroff / reboot (polkit rule above lets user steamos do that).
-@@ -2312,7 +2317,7 @@ Q2VIS_EOF
+@@ -2312,7 +2318,7 @@ Q2VIS_EOF
  # file, and q2blit -G copies those rows into the panel framebuffer.  Same lens math as q2blit -v (bilinear instead of
  # nearest).  Writes --ready FILE after a self-test passes; exits non-zero on any failure (q2display then uses the CPU warp).
  #   q2gpuwarp [--xwd F] [--shm F] [--ready F] [-w 1832] [-h 1920] [-b 1060d0] [-s 95] [-t 240] [-d 0] [-f rgb|bgr] [--allow-sw]
@@ -340,7 +355,7 @@ index c408488..fa22dd4 100644
  
  A = sys.argv[1:]
  def opt(name, default):
-@@ -2326,6 +2331,19 @@ MON, TMAX, DCTR = int(opt('-s', '95')) / 100.0, int(opt('-t', '240')) / 100.0, f
+@@ -2326,6 +2332,19 @@ MON, TMAX, DCTR = int(opt('-s', '95')) / 100.0, int(opt('-t', '240')) / 100.0, f
  SWAP = opt('-f', 'rgb') == 'bgr'
  ALLOW_SW = '--allow-sw' in A
  PW, PH, PPITCH, EW, EH = 1920, 3664, 7680, 1832, 1920
@@ -360,7 +375,7 @@ index c408488..fa22dd4 100644
  
  def log(m):
      try:
-@@ -2455,7 +2473,7 @@ glGetProgramInfoLog = fn('glGetProgramInfoLog', None, u, i, vp, C.c_char_p)
+@@ -2455,7 +2474,7 @@ glGetProgramInfoLog = fn('glGetProgramInfoLog', None, u, i, vp, C.c_char_p)
  glUseProgram = fn('glUseProgram', None, u)
  glGetUniformLocation = fn('glGetUniformLocation', i, u, C.c_char_p)
  glUniform1f = fn('glUniform1f', None, i, f); glUniform2f = fn('glUniform2f', None, i, f, f)
@@ -369,7 +384,7 @@ index c408488..fa22dd4 100644
  glGenFramebuffers = fn('glGenFramebuffers', None, i, C.POINTER(u))
  glBindFramebuffer = fn('glBindFramebuffer', None, u, u)
  glFramebufferTexture2D = fn('glFramebufferTexture2D', None, u, u, u, u, i)
-@@ -2581,6 +2599,74 @@ vec3 srcmap(float cx, float cy, float eye) {
+@@ -2581,6 +2600,74 @@ vec3 srcmap(float cx, float cy, float eye) {
    return vec3(sx, sy, 1.0);
  }
  '''
@@ -444,7 +459,7 @@ index c408488..fa22dd4 100644
  LENSES = [63.0]   # mm apart
  def lens_distance(raw, points):
      """mm between the lenses of a Quest 3S, as Meta's libiad-utils.so has it: a straight line through three slider positions
-@@ -2607,7 +2693,7 @@ def slider():
+@@ -2607,7 +2694,7 @@ def slider():
              time.sleep(1)
      except (OSError, IndexError, ValueError, ZeroDivisionError) as e:
          log('lens slider not used, picture for %.1f mm: %r' % (LENSES[0], e))
@@ -453,7 +468,7 @@ index c408488..fa22dd4 100644
      threading.Thread(target=slider, daemon=True).start()
  WARP = COMMON + '''
  uniform sampler2D src;
-@@ -2636,6 +2722,10 @@ void main() {   /* per panel row: bounding box of the source pixels it uses */
+@@ -2636,6 +2723,10 @@ void main() {   /* per panel row: bounding box of the source pixels it uses */
  }
  '''
  VERT = '#version 120\nvoid main() { gl_Position = gl_Vertex; }\n'
@@ -464,7 +479,7 @@ index c408488..fa22dd4 100644
  
  if os.path.isdir('/opt/q3s'):   # the pointer, on pictures that do not come from Xvfb (which draws its own)
      WARP = WARP.replace('uniform float swaprb;', 'uniform float swaprb;\nuniform sampler2D cur;\nuniform vec4 curbox;').replace('  if (swaprb', '''  vec2 k = (m.xy + 0.5 - curbox.xy) / max(curbox.zw, 1.0);
-@@ -2659,6 +2749,7 @@ def program(fs):
+@@ -2659,6 +2750,7 @@ def program(fs):
          b = C.create_string_buffer(4096); glGetProgramInfoLog(p, 4096, None, b)
          die('program link: ' + b.value.decode(errors='replace')[:600])
      glUseProgram(p)
@@ -472,7 +487,7 @@ index c408488..fa22dd4 100644
      for n, v in (('srcsz', (CW, CH)), ('dctr', DCTR), ('tmax', TMAX), ('hh', MON), ('aspect', CW / CH), ('lensin', (63.40085 - LENSES[0]) / 2000)):
          l = glGetUniformLocation(p, n.encode())
          if l >= 0:
-@@ -2671,26 +2762,31 @@ def draw():
+@@ -2671,26 +2763,31 @@ def draw():
      glDrawArrays(5, 0, 4)
  
  # 1) per-row source bounds (once)
@@ -519,7 +534,7 @@ index c408488..fa22dd4 100644
  glUniform3f(glGetUniformLocation(pw, b'bg'), ((BG >> 16) & 255) / 255.0, ((BG >> 8) & 255) / 255.0, (BG & 255) / 255.0)
  glUniform1f(glGetUniformLocation(pw, b'swaprb'), 1.0 if SWAP else 0.0)
  ts = tex(CW, CH, 0x8058, 0x80E1, 0x1401, 0x2601)
-@@ -2744,6 +2840,8 @@ def kms_frame():
+@@ -2744,6 +2841,8 @@ def kms_frame():
                  if KST[j_] == 2: KST[j_] = 0     # lost answer: reuse
              break
      k_ = KST.index(0) if 0 in KST else 0
@@ -528,7 +543,7 @@ index c408488..fa22dd4 100644
      glBindFramebuffer(FB, KFB[k_]); glDisable(0x0C11); draw(); glEnable(0x0C11); glFinish()
      KST[k_] = 2; KLAST = k_
      try: KSOCK.sendall(b'F %d\n' % k_)
-@@ -2787,8 +2885,11 @@ for attempt in range(3):
+@@ -2787,8 +2886,11 @@ for attempt in range(3):
      if e:
          die('GL error 0x%x in the first frame' % e)
      tfull = time.time() - t0
@@ -542,7 +557,7 @@ index c408488..fa22dd4 100644
      srcpx, diff = min(((v, max(abs(((cvt(v) >> s) & 255) - ((centre >> s) & 255)) for s in (0, 8, 16))) for v in srcs), key=lambda x: x[1])
      log('self-test %d: first full frame %.0f ms, border %s, centre %08x vs source %08x' %
          (attempt + 1, tfull * 1000, 'ok' if not bad else 'WRONG %s' % bad, centre, cvt(srcpx)))
-@@ -3007,7 +3108,7 @@ while True:
+@@ -3007,7 +3109,7 @@ while True:
          if v != vr_on:
              vr_on = v
              log('SteamVR %s the panel' % ('has' if v else 'released'))
@@ -551,7 +566,7 @@ index c408488..fa22dd4 100644
              if not v:                     # back to the desktop: redraw everything
                  upload(0, 0, CW, CH)
                  if EGLMODE:
-@@ -3052,7 +3153,12 @@ while True:
+@@ -3052,7 +3154,12 @@ while True:
          cur_last = cp; ncur += 1
      now = time.time()
      x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, CW), min(y1, CH)
@@ -565,7 +580,7 @@ index c408488..fa22dd4 100644
          t0 = now
          upload(x0, y0, x1, y1)
          if EGLMODE:
-@@ -3060,7 +3166,10 @@ while True:
+@@ -3060,7 +3167,10 @@ while True:
                  detach(); continue
              nfr += 1; tsum += time.time() - t0; tlast = time.time(); rows += PH
              dt = time.time() - t0; tmax = max(tmax, dt)
@@ -577,7 +592,7 @@ index c408488..fa22dd4 100644
              continue
          rg = []
          for e0, e1 in ((0, EW), (EW, PH)):     # each eye separately (a change touches rows in both)
-@@ -3085,7 +3194,7 @@ while True:
+@@ -3085,7 +3195,7 @@ while True:
          if EGLMODE: kms_poll(0.0)
          if burst and now - tlast > 0.3:  # activity ended: post the touched rows once more (no GPU work)
              post(burst); burst = None
@@ -586,7 +601,7 @@ index c408488..fa22dd4 100644
      if now - tlog > 30:
          if nfr:
              log('%d frames in %.0f s, %.1f ms each (upload+render+readback), slowest %.0f ms, %d panel rows/frame, %d cursor moves' %
-@@ -3123,6 +3232,26 @@ echo $$ > /run/q2display.pid
+@@ -3123,6 +3233,26 @@ echo $$ > /run/q2display.pid
  grep -q q2_gpuwarp=0 /proc/cmdline && M=cpu
  BA=$(cat /tmp/q2blitargs 2>/dev/null)
  XWD=/tmp/q2fb/Xvfb_screen0
@@ -613,7 +628,7 @@ index c408488..fa22dd4 100644
  cpu_blit() {
    pkill -x q2blit 2>/dev/null; sleep 0.3
    /usr/bin/q2blit $BA $XWD >>/tmp/q2-blit.log 2>&1 &
-@@ -3599,8 +3728,12 @@ if [ -f $Q2GPUICD ] && { [ -e /tmp/q2vrgpu-on ] || [ "$(cat /var/lib/q2/vrgpu 2>
+@@ -3599,8 +3729,12 @@ if [ -f $Q2GPUICD ] && { [ -e /tmp/q2vrgpu-on ] || [ "$(cat /var/lib/q2/vrgpu 2>
  # Never spawn a second reader here; it would steal the exclusive stream.
  if systemctl is-active --quiet q2-headtrack.service; then
    L "head tracking already owned by q2-headtrack.service"
@@ -627,7 +642,7 @@ index c408488..fa22dd4 100644
      systemctl reset-failed q3s-meta 2>/dev/null; bash /opt/q3s/meta/island-inner.sh live </dev/null >/dev/null 2>&1 && META=1
    fi
    L "head tracking: Meta's (q3s-meta $(systemctl is-active q3s-meta), log /var/log/q3s/metapose.txt)"
-@@ -3749,6 +3882,9 @@ elif [ -S /run/q2kms-ctl.sock ]; then q2kms hz 90 >/dev/null 2>&1; fi
+@@ -3749,6 +3883,9 @@ elif [ -S /run/q2kms-ctl.sock ]; then q2kms hz 90 >/dev/null 2>&1; fi
  export Q2VR_PANEL_HZ=$PANELHZ; echo "$VRHZ" > /run/q2vrhz
  [ "$VRHZ" = "$PREFHZ" ] || sed -i "s/\\(\"\\(preferredR\\|r\\)efreshRate\": *\\)[0-9]*/\\1$VRHZ/" "$CFG/steamvr.vrsettings"
  PDEF=22; [ -e /run/q2kms.ready ] && case $PANELHZ in 60) PDEF=35;; 72) PDEF=32;; 120) PDEF=24;; *) PDEF=27;; esac   # desk-454: 60 and 120 are worked out (15 ms lead + one refresh + the 1-3 ms left over at 90 and 72), not measured; desk-371: zero-copy with the 13 ms vsync lead: tick -> on the panel 24 ms at 90 Hz; desk-378: one refresh is 13.9 ms at 72 Hz; desk-379: 15 ms lead -> 26 ms -> 27; desk-382: 72 Hz measured 31 ms -> 32
@@ -637,7 +652,7 @@ index c408488..fa22dd4 100644
  PHOTON=$(cat /var/lib/q2/photonms 2>/dev/null | tr -cd 0-9); PHOTON=${PHOTON:-$PDEF}   # desk-140: 16 -> 22 ms (layer copy + panel copy + scan-out measured ~20 ms); Ctrl+Alt+P cycles
  # desk-455: a page of our own in SteamVR's settings.  driver_q2hmd hands a choice to settings.py (/run/user/1000/q2-set), which keeps it for the next start.
  # SteamVR's own "Restart SteamVR" button there needs its desktop window, which does not run here: hence the one on the page.
-@@ -3789,7 +3925,7 @@ L "starting vrserver for ${T}s (driver $D, ICD $ICD)"
+@@ -3789,7 +3926,7 @@ L "starting vrserver for ${T}s (driver $D, ICD $ICD)"
  # Quest 2 and Quest 3S (/opt/q3s): after rotation, panel rows 0..1831 are the physical right eye.
  LEFT_LOWER=0
  rm -f /run/q2-left-lower
@@ -646,7 +661,7 @@ index c408488..fa22dd4 100644
     { grep -Eq '(^|[[:space:]])androidboot\.hardware=hollywood([[:space:]]|$)' /proc/cmdline &&
       tr -d '\000' < /proc/device-tree/model | grep -Eq '^Hollywood( \([^)]+\))?$'; }; then
    LEFT_LOWER=1
-@@ -3811,7 +3947,19 @@ if [ "$PANELHZ" -le 72 ] && [ -s /run/q2kms.scale ] && [ "$LEFT_LOWER" = 1 ]; th
+@@ -3811,7 +3948,19 @@ if [ "$PANELHZ" -le 72 ] && [ -s /run/q2kms.scale ] && [ "$LEFT_LOWER" = 1 ]; th
  fi
  PSCALE=$(cat /var/lib/q2/panelscale 2>/dev/null | tr -cd 0-9); PSCALE=${PSCALE:-$PDEFAULT}
  DISPENV=""
@@ -667,7 +682,7 @@ index c408488..fa22dd4 100644
    # desk-374: height a multiple of 4 too - turnip pads a linear image to 4 rows, and the direct scanout (layer) draws
    # into q2kmsd's buffers as linear images: 2930 rows needed 2 rows more than the buffer had (copy path again)
    PW=$(( 1920 * PSCALE / 100 / 4 * 4 )); PH=$(( 3664 * PSCALE / 100 / 4 * 4 ))
-@@ -3840,8 +3988,9 @@ L "gpu: preemption $(cat $KG/preemption 2>/dev/null) level $(cat $KG/preempt_lev
+@@ -3840,8 +3989,9 @@ L "gpu: preemption $(cat $KG/preemption 2>/dev/null) level $(cat $KG/preempt_lev
  # desk-350: + flushall = the right-eye blocks (a black, blocky "ghost laser" drawn with stale data in the second eye)
  # are a GPU cache bug in Turnip on KGSL: flushing after every draw removes them (panel captures with q2vrshot), and the
  # compositor's GPU time did not go up (dashboard 7.2 ms -> 6.2 ms).  lrz/multipos/ubwc/tiling/overlay quality: no effect.
@@ -679,7 +694,7 @@ index c408488..fa22dd4 100644
   [ "$CTU" = - ] && CTU=""; [ "$LVL" -ge 4 ] && CTU=""
  L "compositor: TU_DEBUG=${CTU:-(none)} (Frame: sysmem rendering for the compositor)"
  cat > /tmp/q2vr-run.sh <<EOF
-@@ -3851,9 +4000,10 @@ export HOME="$HOMED" USER=$U XDG_RUNTIME_DIR=/run/user/$UIDN DISPLAY=:0 LANG=C.U
+@@ -3851,9 +4001,10 @@ export HOME="$HOMED" USER=$U XDG_RUNTIME_DIR=/run/user/$UIDN DISPLAY=:0 LANG=C.U
  # every process (since desk-253) cost the compositor ~3 ms a frame (7.6 -> 10.7 ms GPU, ~30% frames dropped); the panel
  # test's variant F proved Steam's VR panels work without it.  /var/lib/q2/extlinear = old behaviour.
  Q2EXTLIN=0; [ -e /var/lib/q2/extlinear ] && Q2EXTLIN=1
@@ -691,7 +706,7 @@ index c408488..fa22dd4 100644
  # desk-363: vsync ticks this many us ahead of the real refresh, so the compositor starts early enough for our copy +
  # flip; /var/lib/q2/vblead (us).  Raise /var/lib/q2/photonms by the same amount so head prediction still lands right.
  # desk-371: default 13000 - the compositor's frame + our copy is done 17-20 ms after its tick (more under load: Steam's
-@@ -3867,7 +4017,7 @@ export Q2VR_KMSTRIM=$(cat /var/lib/q2/kmstrim 2>/dev/null | tr -cd 0-9 | grep .
+@@ -3867,7 +4018,7 @@ export Q2VR_KMSTRIM=$(cat /var/lib/q2/kmstrim 2>/dev/null | tr -cd 0-9 | grep .
  # desk-367: late reprojection (timewarp) in the display layer; /var/lib/q2/tw: 0 (default) = the transfer copy (1.45 ms
  # of GPU a frame; it stalled to ~9 fps only under Facet), 2 = plain shader copy (exact pixels, ~2.0 ms), 1 = timewarp
  # (render pose held per tick, re-aimed at the newest pose; resamples the finished picture)
@@ -700,7 +715,7 @@ index c408488..fa22dd4 100644
  # desk-433: size of the rendered view, % of Meta's own (100-130); the extra keeps its black edges out of sight
  export Q2VR_FOV=$(cat /var/lib/q2/fov 2>/dev/null | tr -cd 0-9 | grep . || echo 110)
  ${TUPRIO:+export TU_KGSL_PRIO=$TUPRIO}
-@@ -3988,7 +4138,8 @@ import math, os, select, signal, struct, sys, time
+@@ -3988,7 +4139,8 @@ import math, os, select, signal, struct, sys, time
  
  PIDF = '/run/q2headtrack.pid'
  TRIG = '/dev/shm/q2ht-'     # hotkeys run as the desktop user: they drop a trigger file, the root daemon picks it up
@@ -710,7 +725,7 @@ index c408488..fa22dd4 100644
      open(TRIG + sys.argv[1], 'w').close()
      sys.exit(0)
  
-@@ -4008,6 +4159,7 @@ os.ftruncate(fd, 4096); os.fchmod(fd, 0o644)
+@@ -4008,6 +4160,7 @@ os.ftruncate(fd, 4096); os.fchmod(fd, 0o644)
  import mmap
  pm = mmap.mmap(fd, 4096)
  seq = 0
@@ -718,7 +733,7 @@ index c408488..fa22dd4 100644
  def publish(q, w, t):
      global seq
      seq += 1; struct.pack_into('<I', pm, 0, seq)          # odd: writing
-@@ -4023,7 +4175,9 @@ def wr(p, v):
+@@ -4023,7 +4176,9 @@ def wr(p, v):
      except Exception as e:
          log('warn %s: %s' % (p, e))
  wr('/sys/class/firmware/timeout', 1)
@@ -729,7 +744,7 @@ index c408488..fa22dd4 100644
  FAKE = os.environ.get('Q2HT_FAKE')   # test hook: synthetic IMU (up axis -x, yaw 90 deg/s for 1 s after 2 s)
  try:
      if FAKE: raise StopIteration
-@@ -4043,6 +4197,7 @@ if not FAKE:
+@@ -4043,6 +4198,7 @@ if not FAKE:
  # command; it does not acquire image pixels. This process remains the sole
  # SyncBoss owner.
  def _camera_enabled():
@@ -737,7 +752,7 @@ index c408488..fa22dd4 100644
      if 'Q2HT_CAMERA' in os.environ:
          return os.environ.get('Q2HT_CAMERA', '').strip() == '1'
      try:
-@@ -4333,26 +4488,78 @@ def fake_samples():
+@@ -4333,26 +4489,78 @@ def fake_samples():
          else:                                          # worn upright, turns left 90 deg between 3 and 4 s
              yaw = 90.0 if 3.0 <= ts < 4.0 else 0.0
              yield t, (1.0, 0.0, 0.0), (yaw, 0.0, 0.0)   # Quest 2 mounting: IMU +x = up
@@ -828,7 +843,7 @@ index c408488..fa22dd4 100644
              seen[ty] = seen.get(ty, 0) + 1
              if ty in (0x8f, 0x90, 0x93):
                  try: ctl_packet(ty, d)
-@@ -4360,13 +4567,20 @@ def samples():
+@@ -4360,13 +4568,20 @@ def samples():
                      CST['bad'] += 1
                      if CST['bad'] <= 5: log('controller packet error %r: %s' % (e, d.hex()))
                  continue
@@ -856,7 +871,7 @@ index c408488..fa22dd4 100644
              ctl_stats()
  
  # ---- quaternion helpers (w, x, y, z) ----
-@@ -4403,7 +4617,23 @@ def to_head(v, m):
+@@ -4403,7 +4618,23 @@ def to_head(v, m):
  DEFAULT = ((1, 0, 0), (0, 0, 1))
  ORIENTS = [DEFAULT] + [(u, f) for u in AX for f in AX if sum(x*y for x, y in zip(u, f)) == 0 and (u, f) != DEFAULT]
  MAPF = '/var/lib/q2/imu_map2'
@@ -880,7 +895,7 @@ index c408488..fa22dd4 100644
      u, f = ORIENTS[i % len(ORIENTS)]; return (cross(f, u), u, f)
  state = {'k': 0, 'recenter': False, 'remap': False}
  try:
-@@ -4432,7 +4662,7 @@ def _on_term(*a):
+@@ -4432,7 +4663,7 @@ def _on_term(*a):
  
  signal.signal(signal.SIGTERM, _on_term)
  signal.signal(signal.SIGINT, _on_term)
@@ -889,7 +904,7 @@ index c408488..fa22dd4 100644
      try: os.unlink(TRIG + f)
      except Exception: pass
  # look-ahead: the published orientation is predicted this far ahead (gyro rate x time) to hide the display delay;
-@@ -4450,6 +4680,12 @@ def poll_triggers():
+@@ -4450,6 +4681,12 @@ def poll_triggers():
              try:
                  os.makedirs(os.path.dirname(PREDF), exist_ok=True); open(PREDF, 'w').write('%d\n' % state['pred'])
              except Exception: pass
@@ -902,7 +917,7 @@ index c408488..fa22dd4 100644
      if os.path.exists(TRIG + 'recenter'):
          os.unlink(TRIG + 'recenter'); state['recenter'] = True
      if os.path.exists(TRIG + 'next'):
-@@ -4544,7 +4780,7 @@ log('calibrated from %d samples: accel %+.2f %+.2f %+.2f g ; gyro bias %+.2f %+.
+@@ -4544,7 +4781,7 @@ log('calibrated from %d samples: accel %+.2f %+.2f %+.2f g ; gyro bias %+.2f %+.
      % (n, acc_m[0], acc_m[1], acc_m[2], bias[0], bias[1], bias[2], state['k'], axes_str(M),
         '' if level else ' ; headset not upright (lying down?) - will recenter once it is worn'))
  pending_auto = not level; level_t = 0.0
@@ -911,7 +926,7 @@ index c408488..fa22dd4 100644
  
  # initial orientation: tilt from gravity, yaw 0
  def tilt_quat(acc_head):
-@@ -4555,13 +4791,14 @@ def tilt_quat(acc_head):
+@@ -4555,13 +4792,14 @@ def tilt_quat(acc_head):
      return (math.cos(ang / 2), ax[0]*math.sin(ang / 2), ax[1]*math.sin(ang / 2), ax[2]*math.sin(ang / 2))
  q = tilt_quat(to_head(acc_m, M))
  BW = dict(n=0, t=0.0, s=[0.0, 0.0, 0.0], q=[0.0, 0.0, 0.0], moving=False, fixed=cal_ok, far=[], saved=time.time())
@@ -927,7 +942,7 @@ index c408488..fa22dd4 100644
          log('mounting #%d now: head axes %s' % (state['k'], axes_str(M)))
      if state['recenter']:
          state['recenter'] = False
-@@ -4641,6 +4878,9 @@ for t, a, g in gen:
+@@ -4641,6 +4879,9 @@ for t, a, g in gen:
              if ang > 1e-9:
                  sn = math.sin(ang / 2) / (ang / pdt)
                  qp = qnorm(qmul(q, (math.cos(ang / 2), wf[0]*sn, wf[1]*sn, wf[2]*sn)))
@@ -937,7 +952,19 @@ index c408488..fa22dd4 100644
          publish(qp, wf, now); HEAD['q'] = q        # desk-223: SteamVR predicts from this rate: the lightly smoothed one
      if now - tstat > 10:
          tstat = now
-@@ -5422,8 +5662,14 @@ Q2VRDASH_EOF
+@@ -5218,6 +5459,11 @@ class Tuner:
+         mid = lambda n: sorted(getattr(x, n) for x in v)[len(v) // 2]
+         gaps = sorted(x.clientInterval for x in v)[:max(1, len(v) * 19 // 20)]      # the average, or a picture missed now and then would not show; without the worst (loading)
+         t.samples = (t.samples + [(sum(gaps) / len(gaps), mid('totalRenderGpu'), mid('compGpu'))])[-60:]
++        try:
++            with open('/tmp/q3game.txt', 'w') as f:
++                gap, gpu, own = t.samples[-1]; late = sum(1 for x in v if x.clientInterval > 1.5 * t.frame)
++                f.write('%.0f pictures a second (one every %.1f ms, %d of %d late), graphics chip %.1f ms a picture, %.1f of it SteamVR; %d %% of the pixels\n' % (1000 / gap, gap, late, len(v), gpu, own, t.cur))
++        except (OSError, ZeroDivisionError): pass
+         if len(t.samples) % 6: return
+         t.new = next_scale(t.known, t.cur, t.frame, t.samples); a = t.rd('games.json'); a[t.id] = t.new; t.wr('games.json', a)
+     def finish(t):
+@@ -5422,8 +5668,14 @@ Q2VRDASH_EOF
  import fcntl, mmap, os, struct, sys, time
  
  OUT = []
@@ -952,7 +979,7 @@ index c408488..fa22dd4 100644
      if len(OUT) > 4000: OUT[2000:3000] = ['...']   # desk-440: q2kmsd runs for days; keep the start and the newest
  LOGF = {'test': '/var/log/q2/kms-test.txt', 'serve': '/var/log/q2/kmsd.txt'}.get(sys.argv[1] if len(sys.argv) > 1 else '', '/var/log/q2/kms.txt')
  def save(sync=True):   # sync=False: no wait for the flash - from the display loop while VR frames are due
-@@ -5477,7 +5723,9 @@ def getprops(fd, obj, otype):
+@@ -5477,7 +5729,9 @@ def getprops(fd, obj, otype):
          res[name] = (pid, val)
      return res
  
@@ -962,7 +989,7 @@ index c408488..fa22dd4 100644
      # DRM_IOCTL_MODE_ATOMIC 0xBC: flags, count_objs, objs_ptr, count_props_ptr, props_ptr, prop_values_ptr, reserved, user_data
      import ctypes
      objs = list(objprops.keys())
-@@ -5920,7 +6168,10 @@ def serve(fd, info):
+@@ -5920,7 +6174,10 @@ def serve(fd, info):
      def fail(why):
          P('kmsd: NOT taking over: %s' % why); save()
          open('/run/q2kms.failed', 'w').write(why + '\n'); sys.exit(2)
@@ -974,7 +1001,7 @@ index c408488..fa22dd4 100644
      crtc = info['crtcs'][0] if info['crtcs'] else 0
      if not con: fail('no connected display (crtc %d)' % crtc)
      q3s = os.path.exists('/etc/q3s')   # another display engine: its registers are not read, the mode is set by us
-@@ -5928,13 +6179,13 @@ def serve(fd, info):
+@@ -5928,13 +6185,13 @@ def serve(fd, info):
      if modeset:
          # kexec: nothing handed the lit panel over (no cont-splash), so the CRTC is off - switch it on ourselves
          # with the panel's own 90 Hz mode (DSI-1 lists 120/90/72/60; never anything else)
@@ -991,7 +1018,7 @@ index c408488..fa22dd4 100644
      try:
          en, ht, vt = (1, 432, 4916) if modeset else intf_timing()
      except Exception as e:
-@@ -5981,10 +6232,9 @@ def serve(fd, info):
+@@ -5981,10 +6238,9 @@ def serve(fd, info):
          while not os.path.exists('/run/q2kms.go'):
              if os.path.exists('/run/q2kms.giveup'): fail('the desktop stopped waiting')
              time.sleep(0.05)
@@ -1003,7 +1030,7 @@ index c408488..fa22dd4 100644
      off = struct.unpack_from('<Q', ioctl(fd, IOWR(0xB3, 16), struct.pack('<IIQ', handle, 0, 0)), 8)[0]
      mm = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=off)
      try:   # start with the desktop frame the GPU warp left, else black
-@@ -6041,6 +6291,7 @@ def serve(fd, info):
+@@ -6041,6 +6297,7 @@ def serve(fd, info):
          blob = struct.unpack_from('<I', ioctl(fd, IOWR(0xBD, 16), struct.pack('<QII', ctypes.addressof(rb), 68, 0)), 12)[0]
          switch_on = {crtc: [(cp['MODE_ID'][0], blob), (cp['ACTIVE'][0], 1)],
                       con['id']: [(getprops(fd, con['id'], 0xc0c0c0c0)['CRTC_ID'][0], crtc)]}
@@ -1011,7 +1038,7 @@ index c408488..fa22dd4 100644
      else:
          try:
              ioctl(fd, IOWR(0xA2, 104), struct.pack('<QIIIIIII', ctypes.addressof(conarr), 1, crtc, fb, 0, 0, 0, 1) + mraw)
-@@ -6054,22 +6305,25 @@ def serve(fd, info):
+@@ -6054,22 +6311,25 @@ def serve(fd, info):
      if q3s:
          ids = sorted(p['id'] for p in info['planes'] if p['poss'] & (1 << info['crtcs'].index(crtc)) and 'SRC_X' in p['props'])
          pairs = [(a, b) for a in ids for b in ids if a < b][:40]
@@ -1046,7 +1073,7 @@ index c408488..fa22dd4 100644
      try:
          if q3s: raise OSError('not read on a Quest 3S')
          en, ht, vt = intf_timing()
-@@ -6100,7 +6354,7 @@ def serve(fd, info):
+@@ -6100,7 +6360,7 @@ def serve(fd, info):
      open('/run/q2kms.ready', 'w').write('-K %s\n' % sp)
      P('kmsd: ready - q2blit -K %s draws into the scanout buffer (%s)' % (sp, 'split' if split else 'one plane')); save()
      try:
@@ -1055,7 +1082,7 @@ index c408488..fa22dd4 100644
      except Exception:
          pass
      # desk-160: zero-copy VR.  The VR display layer (inside vrcompositor) gets VRN extra scanout buffers as dma-bufs,
-@@ -6117,12 +6371,12 @@ def serve(fd, info):
+@@ -6117,12 +6377,12 @@ def serve(fd, info):
      # free for the GPU).  The compositor then draws its final (lens-distorted) image with fewer pixels - that pass was
      # 7 million pixels per frame.  Which planes can scale is tested here (TEST_ONLY commits: nothing is changed).
      def pair_req(pair, fbid, sw, sh):
@@ -1072,7 +1099,7 @@ index c408488..fa22dd4 100644
              if 'zpos' in pp: d[pid].append((pp['zpos'][0], 0))
          return d
      def off_req(pair, keep=()):
-@@ -6134,19 +6388,20 @@ def serve(fd, info):
+@@ -6134,19 +6394,20 @@ def serve(fd, info):
      scale_pair = None
      if split:
          try:
@@ -1098,7 +1125,7 @@ index c408488..fa22dd4 100644
              drop_fbs([[th, tfb, -1]])   # was only tested with, never shown (16 MB)
          except OSError as e:
              P('kmsd: scaling test: %s' % e)
-@@ -6215,8 +6470,7 @@ def serve(fd, info):
+@@ -6215,8 +6476,7 @@ def serve(fd, info):
              req = pair_req(vr['pair'], vr['fbs'][k], vr['w'], vr['h'])
              req.update(off_req(split, keep=vr['pair']))
          else:
@@ -1108,7 +1135,7 @@ index c408488..fa22dd4 100644
          atomic(fd, req, flags)
          vr['first'] = False
      def vr_end(why):
-@@ -6280,7 +6534,7 @@ def serve(fd, info):
+@@ -6280,7 +6540,7 @@ def serve(fd, info):
          if kind == 'desktop' and vcl and vr and vr.get('kind') == 'vr':
              c.sendall(b'BUSY\n'); c.close(); return
          if load and kind == 'vr': load_until = min(load_until, time.monotonic() + 20)   # its first picture ends the loading picture
@@ -1117,7 +1144,7 @@ index c408488..fa22dd4 100644
              c.sendall(b'NOVR\n'); c.close(); P('kmsd: VR display %dx%d refused' % (w, h)); return
          pair = split if (w, h) == (W, H) else scale_pair
          if not pair:
-@@ -6299,7 +6553,7 @@ def serve(fd, info):
+@@ -6299,7 +6559,7 @@ def serve(fd, info):
          socket.send_fds(c, [('VRBUF %d %d %d %d %d\n' % (VRN, w, h, pitch_, size_)).encode()], [m[2] for m in made])
          vcl = c; vr = dict(pair=pair, w=w, h=h, fbs=fbs_, first=True, kind=kind)
          if kind == 'vr': desk_blit(True)
@@ -1126,7 +1153,105 @@ index c408488..fa22dd4 100644
      blanked = False   # q2sleep standby: planes disabled, CRTC/mode kept active (no DSI off/on, no timing change)
      def blank_panel():
          nonlocal blanked, pending, queued, onscreen, hz_req
-@@ -7720,7 +7974,7 @@ Q2PK_EOF
+@@ -6644,6 +6904,7 @@ UNIT
+   cat > $NR/usr/bin/q2shmclean <<'Q2SHM_EOF'
+ #!/usr/bin/env python3
+ import glob, os, time
++import ctypes
+ LOG = '/var/log/q2/shmclean.txt'
+ PFX = '/dev/shm/u1000-'
+ # desk-445: and only when they hold a lot.  Reading every program's memory map makes each of them wait for a moment when it needs
+@@ -6685,6 +6946,40 @@ class Idle:
+     def __init__(s, proc='/proc', off='/var/lib/q2/noidlereclaim'): s.proc = proc; s.off = off; s.cpu = {}; s.wait = {}; s.n = 0
+     def rd(s, *p):
+         with open('/'.join((s.proc,) + p), 'rb') as f: return f.read().decode('latin1')
++    # Quest 3 (Linux 5.10): no reclaim file, but process_madvise.  And when a game starts, Steam's and SteamVR's web pages go first: what they
++    # still use comes back at once, the rest makes room for the game.
++    PAGES = ('steamwebhelper', 'vrwebhelper', 'steam', 'vrdashboard', 'plasmashell', 'kwin_x11', 'gamescope-wl')
++    def away(s, p):
++        f = '%s/%s/reclaim' % (s.proc, p)
++        if os.path.exists(f):
++            with open(f, 'r+') as g: g.write('anon')
++            return
++        class V(ctypes.Structure): _fields_ = [('at', ctypes.c_void_p), ('size', ctypes.c_size_t)]
++        parts = []
++        for l in s.rd(p, 'maps').splitlines():
++            w = l.split(None, 5)
++            if w[1][:2] == 'rw' and w[1][3] == 'p' and w[4] == '0' and (len(w) < 6 or w[5].startswith(('[heap]', '[anon'))):
++                a, b = (int(x, 16) for x in w[0].split('-')); parts.append((a, b - a))
++        c = ctypes.CDLL(None, use_errno=True); c.syscall.restype = ctypes.c_long; fd = c.syscall(434, int(p), 0)      # pidfd_open
++        if fd < 0: raise OSError(ctypes.get_errno(), 'pidfd_open')
++        try:
++            for i in range(0, len(parts), 512):
++                k = parts[i:i + 512]; v = (V * len(k))(*k)
++                c.syscall(440, fd, v, ctypes.c_size_t(len(k)), 21, ctypes.c_ulong(0))      # process_madvise(MADV_PAGEOUT)
++        finally: os.close(fd)
++    def room(s, game):
++        """a game has started -> [(pid, name, KB given up)]"""
++        done = []
++        for p in os.listdir(s.proc):
++            if not p.isdigit(): continue
++            try:
++                name = s.rd(p, 'comm').strip()
++                if name not in s.PAGES: continue
++                own = lambda: next((int(l.split()[1]) for l in s.rd(p, 'status').splitlines() if l.startswith('RssAnon:')), 0)
++                a = own()
++                if a >= s.BIG: s.away(p); done.append((p, name, a - own()))
++            except (OSError, ValueError, IndexError): pass
++        return done
+     def step(s):
+         # once a minute -> [(pid, name, KB given up)]
+         s.n += 1; old, s.cpu = s.cpu, {}; done = []
+@@ -6699,13 +6994,29 @@ class Idle:
+                 own = lambda: {l.split(':')[0]: int(l.split()[1]) for l in s.rd(p, 'status').splitlines() if l.startswith(('RssAnon:', 'VmLck:'))}
+                 m = own()
+                 if m.get('VmLck', 0) or m.get('RssAnon', 0) < s.BIG: continue
+-                with open('%s/%s/reclaim' % (s.proc, p), 'r+') as g: g.write('anon')
++                s.away(p)
+                 x = s.wait.get(k, (0, 5))[1] * 2; s.wait[k] = (s.n + x, x)                  # 10, 20, 40 ... minutes: it may need it again
+                 done.append((p, name, m['RssAnon'] - own().get('RssAnon', 0)))
+             except (OSError, ValueError, IndexError): pass
+         s.wait = {k: v for k, v in s.wait.items() if k in s.cpu or v[0] > s.n}
+         return done
+ idle = Idle()
++def rest(seconds, last=['']):
++    """a minute's pause; on the Quest 3 a game that starts in it gets room"""
++    if not os.path.exists('/opt/q3s/quest3'): time.sleep(seconds); return
++    end = time.monotonic() + seconds
++    while time.monotonic() < end:
++        time.sleep(5)
++        try: game = open('/run/q2game').read().strip()
++        except OSError: game = ''
++        if game and game != last[0]:
++            try:
++                os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(0))
++                got = idle.room(game); text = 'room for the game: %d MB of other programs compressed: %s' % (sum(x[2] for x in got) // 1024, ' '.join('%s:%d' % (n, k // 1024) for p, n, k in got))
++                with open('/dev/kmsg', 'w') as k: k.write('q2-memory: ' + text[:800] + '\n')
++                os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
++            except (OSError, ValueError): pass
++        last[0] = game
+ prev = set(); after = 0        # after = what was left when nothing more could go: not again before it has grown by a quarter
+ while True:
+     try:
+@@ -6713,7 +7024,7 @@ while True:
+         if got:
+             with open(LOG, 'a') as lg: lg.write('%s idle programs, %d MB compressed: %s\n' % (time.strftime('%F %T'), sum(x[2] for x in got) // 1024, ' '.join('%s(%s):%d' % (n, p, kb // 1024) for p, n, kb in got)))
+     except Exception: pass
+-    if not prev and held() < max(MUCH, after * 5 // 4): time.sleep(60); continue
++    if not prev and held() < max(MUCH, after * 5 // 4): rest(60); continue
+     used = in_use()
+     unused = {f for f in glob.glob(PFX + '*') if os.path.isfile(f) and f not in used}
+     n = kb = 0
+@@ -6725,7 +7036,7 @@ while True:
+         with open(LOG, 'a') as lg: lg.write('%s removed %d unused segments, %d MB\n' % (time.strftime('%F %T'), n, kb // 1024))
+     prev = unused - prev
+     if not prev: after = held()
+-    time.sleep(60)
++    rest(60)
+ Q2SHM_EOF
+   chmod 755 $NR/usr/bin/q2shmclean
+   cat > $NR/etc/systemd/system/q2-shmclean.service <<'UNIT'
+@@ -7720,7 +8031,7 @@ Q2PK_EOF
    # charger driver's estimate) and "bq27z561-0" (the fuel-gauge chip measuring the cell - the accurate one), so UPower
    # and Steam listed two batteries.  UPower alone is kept from reading the charger driver's node; charging is untouched.
    QB=$(readlink -f /sys/class/power_supply/battery 2>/dev/null)
@@ -1135,7 +1260,80 @@ index c408488..fa22dd4 100644
      mkdir -p $NR/etc/systemd/system/upower.service.d
      printf '[Service]\nInaccessiblePaths=-%s\n' "$QB" > $NR/etc/systemd/system/upower.service.d/q2-onebattery.conf
    fi
-@@ -10348,7 +10602,10 @@ def act(a):
+@@ -9825,11 +10136,18 @@ import os, sys, time
+ STEAM, COMP, WEB, UI, SMALL = range(0, 6), range(6, 8), range(2, 7), range(4, 7), range(0, 4)
+ GAME, FAST = range(2, 8), range(4, 8); MOST = 3; BUSY = 0.15       # BUSY = part of a core
+ FIRST = {'comp': -10, 'server': -5, 'game': -4}
++OWN = range(2, 7)                                                  # a thread on these has not chosen its cores itself
++QUEST3 = os.path.exists('/opt/q3s/quest3')
++if QUEST3:      # 6 cores that hardly differ: 0-1 up to 2.05 GHz, 2-5 up to 2.36.  While a game runs, Steam and SteamVR's web pages get 0-1
++    STEAM, COMP, WEB, UI, SMALL = range(6), range(2, 6), range(6), range(6), range(2)
++    GAME, FAST, OWN = range(6), range(2, 6), range(2, 6)
++LITTLE = range(2)
+ def kind(cmd):
+     """what a program is, by its command line (bytes) -> CPUs of its threads, or None: not ours"""
+     a = cmd.replace(b' ', b'\0').split(b'\0'); p = a[0]; n = p.rsplit(b'/', 1)[-1]      # Chromium writes its own over it, with spaces
+     if n == b'vrcompositor': return 'comp'
+     if n == b'vrserver': return 'server'
++    if QUEST3 and n.startswith(b'vrwebhelper'): return 'web'
+     if b'steamrtarm64/steamwebhelper' in p: return 'gpu' if b'--type=gpu-process' in cmd else 'web'
+     if p.endswith(b'steamrtarm64/steam'): return 'steam'
+     if n.startswith(b'python') and b'/usr/bin/q2vrdash' in a[1:3]: return 'small'
+@@ -9841,7 +10159,8 @@ def busiest(used, fast):
+     """used: {thread: part of a core}, fast: those on the fast cores now (they stay unless another one is clearly busier)"""
+     v = {t: u * (1.5 if t in fast else 1) for t, u in used.items()}
+     return set(sorted((t for t in v if v[t] >= BUSY), key=lambda t: (-v[t], t))[:MOST])
+-def cpus(k, thread):
++def cpus(k, thread, game=False):
++    if QUEST3 and game and k != 'comp': return LITTLE
+     if k == 'gpu' and (thread in ('VizCompositorTh', 'CrGpuMain') or thread.startswith('steamwebhelper')): return UI
+     return {'comp': COMP, 'web': WEB, 'gpu': WEB, 'steam': STEAM, 'small': SMALL}[k]
+ class Places:
+@@ -9849,12 +10168,15 @@ class Places:
+                  nice=lambda t, n: os.setpriority(os.PRIO_PROCESS, t, n), clock=time.monotonic, hz=100):
+         s.proc = proc; s.put = put; s.get = get; s.nice = nice; s.clock = clock; s.hz = hz; s.even = '/var/lib/q2/nogamefirst'
+         s.seen = {}; s.n = 0                                    # pid: [kind, looks, threads done]
++        s.busy = False                                          # a game runs
+         s.games = {}; s.ticks = {}; s.fast = set(); s.at = None # pid: is it a game's; thread: CPU time; threads we moved
+     def rd(s, *p):
+         with open('/'.join((s.proc,) + p), 'rb') as f: return f.read()
+     def step(s):
+         s.n += 1
+-        if s.n % 12 == 1: s.seen = {}
++        busy = any(s.games.values())
++        if s.n % 12 == 1 or QUEST3 and busy != s.busy: s.seen = {}
++        s.busy = busy
+         pids = [p for p in os.listdir(s.proc) if p.isdigit()]
+         for p in set(s.seen) - set(pids): del s.seen[p]
+         for p in set(s.games) - set(pids): del s.games[p]
+@@ -9868,7 +10190,7 @@ class Places:
+                 if not e[0]: continue
+                 ts = set(os.listdir('%s/%s/task' % (s.proc, p)))
+                 for t in ts - e[2]:
+-                    if e[0] != 'server': s.put(int(t), cpus(e[0], s.rd(p, 'task', t, 'comm').decode('latin1').strip()))
++                    if e[0] != 'server': s.put(int(t), cpus(e[0], s.rd(p, 'task', t, 'comm').decode('latin1').strip(), s.busy))
+                     if e[0] in FIRST: s.nice(int(t), FIRST[e[0]])
+                 e[2] = ts
+             except (OSError, ValueError): e[2] = set()      # gone, or a thread ended meanwhile: again next time
+@@ -9895,7 +10217,7 @@ class Places:
+         for t in (want ^ s.fast) if used else ():
+             try:
+                 if t in s.fast: s.fast.discard(t); s.put(t, GAME)
+-                elif set(s.get(t)) >= set(range(2, 7)): s.put(t, FAST); s.fast.add(t)      # else: the game chose its cores itself
++                elif set(s.get(t)) >= set(OWN): s.put(t, FAST); s.fast.add(t)      # else: the game chose its cores itself
+             except OSError: pass
+ class Doze:
+     """the kernel keeps to the limit for as long as the file is open (microseconds; dozing takes 43 to 51, the next step 531)"""
+@@ -9913,7 +10235,7 @@ class Doze:
+ if __name__ == '__main__':
+     x = Places(hz=os.sysconf('SC_CLK_TCK')); told = None; doze = Doze()
+     while not os.path.exists('/var/lib/q2/noaffinity'):
+-        x.step(); doze.set(x.awake()); ids = ' '.join(sorted({g for g in x.games.values() if g}))
++        x.step(); ids = ' '.join(sorted({g for g in x.games.values() if g})); doze.set(x.awake() and (not QUEST3 or bool(ids)))
+         if ids != told:                                         # desk-447: for q2vrdash, which finds the best resolution per game
+             with open('/run/q2game.n', 'w') as f: f.write(ids)
+             os.replace('/run/q2game.n', '/run/q2game'); told = ids
+@@ -10348,7 +10670,10 @@ def act(a):
      elif a == 'tap':
          if 'menu' in ui(): menu('close'); return
          log('power button tap')
@@ -1147,7 +1345,7 @@ index c408488..fa22dd4 100644
          elif vr_up(): menu('dash')
          else: bg(steam_url, 'steam://longpowerpress')
      elif a == 'dash': log('both volume buttons: SteamVR menu'); bg(steamvr_menu)
-@@ -11470,6 +11727,9 @@ class SleepSession:
+@@ -11470,6 +11795,9 @@ class SleepSession:
              os.close(fd)
  
      def crtc_off(self, fd, crtc):
@@ -1829,6 +2027,125 @@ index 49453c7..8646084 100644
          active = drm_props(fd, crtc, 0xcccccccc, {}).get('ACTIVE')
          if active and active[1]:
              self.undo['crtc'] = [crtc, active[0]]
+diff --git a/image/src/prof/q2vraffinity b/image/src/prof/q2vraffinity
+index 0bdbc0e..5d14928 100644
+--- a/image/src/prof/q2vraffinity
++++ b/image/src/prof/q2vraffinity
+@@ -18,11 +18,18 @@ import os, sys, time
+ STEAM, COMP, WEB, UI, SMALL = range(0, 6), range(6, 8), range(2, 7), range(4, 7), range(0, 4)
+ GAME, FAST = range(2, 8), range(4, 8); MOST = 3; BUSY = 0.15       # BUSY = part of a core
+ FIRST = {'comp': -10, 'server': -5, 'game': -4}
++OWN = range(2, 7)                                                  # a thread on these has not chosen its cores itself
++QUEST3 = os.path.exists('/opt/q3s/quest3')
++if QUEST3:      # 6 cores that hardly differ: 0-1 up to 2.05 GHz, 2-5 up to 2.36.  While a game runs, Steam and SteamVR's web pages get 0-1
++    STEAM, COMP, WEB, UI, SMALL = range(6), range(2, 6), range(6), range(6), range(2)
++    GAME, FAST, OWN = range(6), range(2, 6), range(2, 6)
++LITTLE = range(2)
+ def kind(cmd):
+     """what a program is, by its command line (bytes) -> CPUs of its threads, or None: not ours"""
+     a = cmd.replace(b' ', b'\0').split(b'\0'); p = a[0]; n = p.rsplit(b'/', 1)[-1]      # Chromium writes its own over it, with spaces
+     if n == b'vrcompositor': return 'comp'
+     if n == b'vrserver': return 'server'
++    if QUEST3 and n.startswith(b'vrwebhelper'): return 'web'
+     if b'steamrtarm64/steamwebhelper' in p: return 'gpu' if b'--type=gpu-process' in cmd else 'web'
+     if p.endswith(b'steamrtarm64/steam'): return 'steam'
+     if n.startswith(b'python') and b'/usr/bin/q2vrdash' in a[1:3]: return 'small'
+@@ -34,7 +41,8 @@ def busiest(used, fast):
+     """used: {thread: part of a core}, fast: those on the fast cores now (they stay unless another one is clearly busier)"""
+     v = {t: u * (1.5 if t in fast else 1) for t, u in used.items()}
+     return set(sorted((t for t in v if v[t] >= BUSY), key=lambda t: (-v[t], t))[:MOST])
+-def cpus(k, thread):
++def cpus(k, thread, game=False):
++    if QUEST3 and game and k != 'comp': return LITTLE
+     if k == 'gpu' and (thread in ('VizCompositorTh', 'CrGpuMain') or thread.startswith('steamwebhelper')): return UI
+     return {'comp': COMP, 'web': WEB, 'gpu': WEB, 'steam': STEAM, 'small': SMALL}[k]
+ class Places:
+@@ -42,12 +50,15 @@ class Places:
+                  nice=lambda t, n: os.setpriority(os.PRIO_PROCESS, t, n), clock=time.monotonic, hz=100):
+         s.proc = proc; s.put = put; s.get = get; s.nice = nice; s.clock = clock; s.hz = hz; s.even = '/var/lib/q2/nogamefirst'
+         s.seen = {}; s.n = 0                                    # pid: [kind, looks, threads done]
++        s.busy = False                                          # a game runs
+         s.games = {}; s.ticks = {}; s.fast = set(); s.at = None # pid: is it a game's; thread: CPU time; threads we moved
+     def rd(s, *p):
+         with open('/'.join((s.proc,) + p), 'rb') as f: return f.read()
+     def step(s):
+         s.n += 1
+-        if s.n % 12 == 1: s.seen = {}
++        busy = any(s.games.values())
++        if s.n % 12 == 1 or QUEST3 and busy != s.busy: s.seen = {}
++        s.busy = busy
+         pids = [p for p in os.listdir(s.proc) if p.isdigit()]
+         for p in set(s.seen) - set(pids): del s.seen[p]
+         for p in set(s.games) - set(pids): del s.games[p]
+@@ -61,7 +72,7 @@ class Places:
+                 if not e[0]: continue
+                 ts = set(os.listdir('%s/%s/task' % (s.proc, p)))
+                 for t in ts - e[2]:
+-                    if e[0] != 'server': s.put(int(t), cpus(e[0], s.rd(p, 'task', t, 'comm').decode('latin1').strip()))
++                    if e[0] != 'server': s.put(int(t), cpus(e[0], s.rd(p, 'task', t, 'comm').decode('latin1').strip(), s.busy))
+                     if e[0] in FIRST: s.nice(int(t), FIRST[e[0]])
+                 e[2] = ts
+             except (OSError, ValueError): e[2] = set()      # gone, or a thread ended meanwhile: again next time
+@@ -88,7 +99,7 @@ class Places:
+         for t in (want ^ s.fast) if used else ():
+             try:
+                 if t in s.fast: s.fast.discard(t); s.put(t, GAME)
+-                elif set(s.get(t)) >= set(range(2, 7)): s.put(t, FAST); s.fast.add(t)      # else: the game chose its cores itself
++                elif set(s.get(t)) >= set(OWN): s.put(t, FAST); s.fast.add(t)      # else: the game chose its cores itself
+             except OSError: pass
+ class Doze:
+     """the kernel keeps to the limit for as long as the file is open (microseconds; dozing takes 43 to 51, the next step 531)"""
+@@ -106,7 +117,7 @@ class Doze:
+ if __name__ == '__main__':
+     x = Places(hz=os.sysconf('SC_CLK_TCK')); told = None; doze = Doze()
+     while not os.path.exists('/var/lib/q2/noaffinity'):
+-        x.step(); doze.set(x.awake()); ids = ' '.join(sorted({g for g in x.games.values() if g}))
++        x.step(); ids = ' '.join(sorted({g for g in x.games.values() if g})); doze.set(x.awake() and (not QUEST3 or bool(ids)))
+         if ids != told:                                         # desk-447: for q2vrdash, which finds the best resolution per game
+             with open('/run/q2game.n', 'w') as f: f.write(ids)
+             os.replace('/run/q2game.n', '/run/q2game'); told = ids
+diff --git a/kernel/ntsync/ntsync.c b/kernel/ntsync/ntsync.c
+index f39d28b..ccc429a 100644
+--- a/kernel/ntsync/ntsync.c
++++ b/kernel/ntsync/ntsync.c
+@@ -24,6 +24,7 @@
+ #include <linux/sched/signal.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
++#include <linux/version.h>
+ #include "ntsync.h"
+ 
+ #ifndef lockdep_assert
+@@ -35,10 +36,12 @@
+ #define LOCK_STATE_NOT_HELD	0
+ #endif
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 5, 0)
+ static long compat_ptr_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ {
+ 	return file->f_op->unlocked_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
+ }
++#endif
+ 
+ #define NTSYNC_NAME	"ntsync"
+ 
+@@ -862,10 +865,16 @@ static int ntsync_sleep(ktime_t *expires, clockid_t clock)
+ 		schedule();
+ 		return -EINTR;
+ 	}
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 0)
+ 	hrtimer_init_on_stack(&t.timer, clock, HRTIMER_MODE_ABS);
+ 	hrtimer_set_expires(&t.timer, *expires);
+ 	hrtimer_init_sleeper(&t, current);
+ 	hrtimer_start_expires(&t.timer, HRTIMER_MODE_ABS);
++#else
++	hrtimer_init_sleeper_on_stack(&t, clock, HRTIMER_MODE_ABS);
++	hrtimer_set_expires(&t.timer, *expires);
++	hrtimer_sleeper_start_expires(&t, HRTIMER_MODE_ABS);
++#endif
+ 	if (likely(t.task))
+ 		schedule();
+ 	hrtimer_cancel(&t.timer);
 diff --git a/qscreen/qscreen.c b/qscreen/qscreen.c
 index f81fce2..da0d6d9 100644
 --- a/qscreen/qscreen.c
@@ -2129,13 +2446,17 @@ index f81fce2..da0d6d9 100644
  		infd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
  		if (infd < 0) { perror("/dev/kmsg"); return 1; }
 diff --git a/quest3s/hardware.sh b/quest3s/hardware.sh
-index 628410b..384e21f 100644
+index 628410b..fbdc68f 100644
 --- a/quest3s/hardware.sh
 +++ b/quest3s/hardware.sh
-@@ -1,5 +1,53 @@
+@@ -1,5 +1,60 @@
  #!/bin/sh
  # /opt/q3s/hardware (q3s-hardware.service): battery, Wi-Fi and Bluetooth.
-+if [ -e /opt/q3s/quest3 ]; then ( n=0; while :; do
++if [ -e /opt/q3s/quest3 ]; then
++  # a newer way of the kernel's to choose what goes out of memory: it needs much less processor time for that
++  G=/sys/kernel/mm/lru_gen/enabled; [ ! -e $G ] || [ -e /var/lib/q3s/nolrugen ] || echo y > $G
++  echo "q3s-power: memory: newer page ageing $(cat $G 2>/dev/null || echo 'not there'), compressed with $(sed 's/.*\[\(.*\)\].*/\1/' /sys/block/zram0/comp_algorithm 2>/dev/null)" > /dev/kmsg
++( n=0; while :; do
 +  PS=/sys/class/power_supply
 +  U=$PS/usb
 +  # The PMIC battery appears only after ADSP boot. Hide that duplicate from
@@ -2166,7 +2487,9 @@ index 628410b..384e21f 100644
 +           fi ;;
 +      esac ;;
 +  esac
-+  n=$((n + 1)); [ $((n % 6)) = 1 ] || { sleep 10; continue; }
++  n=$((n + 1))
++  g=$(stat -c %Y /tmp/q3game.txt 2>/dev/null || echo 0); [ $((n % 2)) = 1 ] || [ $(($(date +%s) - g)) -gt 15 ] || echo "q3s-game: $(head -c 300 /tmp/q3game.txt | tr '\n' ' ')" > /dev/kmsg
++  [ $((n % 6)) = 1 ] || { sleep 10; continue; }
 +  online=0
 +  for p in "$U" "$PS"/ucsi-source-psy-*; do
 +    case $(cat "$p/online" 2>/dev/null) in 1|2) online=1; break ;; esac
@@ -2181,12 +2504,13 @@ index 628410b..384e21f 100644
 +  [ ! -e /opt/q3s/quest3 ] || for f in /sys/class/drm/card*/{blu_max_overlap_us,blu_current_duty_cycle,backlight_timing,vsync_timing,measured_fps}; do [ ! -e "$f" ] || echo "q3s-power: ${f##*/} $(timeout 1 cat "$f" 2>/dev/null | tr '\n' ' ' | cut -c1-150)" > /dev/kmsg; done
 +  # what the power goes to: the GPU's and the processor's clocks, and the busiest programs of one second (percent of one core)
 +  echo "q3s-power: GPU $(cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null) at $(($(cat /sys/class/kgsl/kgsl-3d0/gpuclk 2>/dev/null || echo 0) / 1000000)) MHz, processor $(cat /sys/devices/system/cpu/cpufreq/policy*/scaling_cur_freq 2>/dev/null | awk '{ printf "%d ", $1 / 1000 }')MHz,$(top -b -n 2 -d 1 -w 200 2>/dev/null | awk '/^ *PID/ { n++; k = 0; next } n == 2 && k++ < 7 { printf " %s %s", $12, $9 }')" > /dev/kmsg
++  echo "q3s-power: memory: $(awk '/^(MemAvailable|SwapTotal|SwapFree):/ { v[$1] = $2 / 1024 } END { printf "%d MB free, %d MB compressed", v["MemAvailable:"], v["SwapTotal:"] - v["SwapFree:"] }' /proc/meminfo); most: $(ps -eo rss=,comm= | awk '{ k = $1; $1 = ""; m[$0] += k } END { for (c in m) printf "%d%s\n", m[c] / 1024, c }' | sort -rn | head -n 9 | tr '\n' ',')" > /dev/kmsg
 +  for z in /sys/class/thermal/thermal_zone*; do case $(cat $z/type) in sys-therm-0|chg-usr|soc-usr) echo "q3s-power: $(cat $z/type) $(cat $z/temp 2>/dev/null)" > /dev/kmsg ;; esac; done
 +  sleep 10; done ) & fi
  for p in /sys/devices/system/cpu/cpufreq/policy*; do echo schedutil > $p/scaling_governor; done   # it starts at full speed, always
  
  # Wi-Fi and Bluetooth are one chip. It starts with Bluetooth's half powered, and then the router does not confirm any of Wi-Fi's
-@@ -29,7 +77,36 @@ i=0; until nmcli -t -f DEVICE,STATE dev 2>/dev/null | grep -q '^wlan0:connected'
+@@ -29,7 +84,36 @@ i=0; until nmcli -t -f DEVICE,STATE dev 2>/dev/null | grep -q '^wlan0:connected'
  
  # What a PC's USB port gives; the charger starts at 100 mA. The ADSP makes this file, 17 s after the start. A wall charger agrees on more.
  u=/sys/class/power_supply/usb
@@ -2714,7 +3038,7 @@ index bd0df06..cc2f0fc 100644
 +done
  while :; do ( in_android /vendor/bin/q3stone - 0.1 ) < $P 2>&1 | grep -E "refused|: -"; done
 diff --git a/quest3s/steamos-root.sh b/quest3s/steamos-root.sh
-index c063aa0..7a9f26d 100644
+index c063aa0..b5761d1 100644
 --- a/quest3s/steamos-root.sh
 +++ b/quest3s/steamos-root.sh
 @@ -2,9 +2,24 @@
@@ -2742,7 +3066,11 @@ index c063aa0..7a9f26d 100644
  # Valve's: the USB port's functions (SteamOS's disk hangs on that cable), updates, boot partitions, swap (it would go to the PC).
  for u in usb-gadget.service usb-gadget-init.service usb-gadget.target rauc.service atomupd.service steamos-boot.service \
           swapfile.service home-swapfile.swap systemd-growfs-root.service; do ln -sf /dev/null $W/$u; done
-@@ -36,6 +51,10 @@ done
+@@ -33,9 +48,14 @@ CONF
+ for l in $W/*.wants/q3s-*; do
+   case "${l##*/}" in q3s-kmsd.service|q3s-desktop.service|q3s-klog.service|q3s-shmclean.service|q3s-buttons.service|q3s-vr.service|q3s-settings.path|q3s-apk.path) ;; *) rm -f "$l" ;; esac
+ done
++[ ! -e $Q/quest3 ] || ln -sf ../q3s-vraffinity.service $W/multi-user.target.wants/   # it knows the Quest 3's 6 cores
  # The first two give the USB port a new function, and SteamOS's disk hangs on that cable. The desktop starts the others: they
  # load Quest 2 drivers and firmware and set up its Bluetooth chip.
  for f in q3susbpc q3spcvr q3swifi q3saudio q3sbt q3sfw; do printf '#!/bin/sh\necho "not on the Quest 3S"\n' > $NR/usr/bin/$f; chmod 755 $NR/usr/bin/$f; done
@@ -2753,16 +3081,16 @@ index c063aa0..7a9f26d 100644
  mkdir -p $NR/var/lib/q3s; : > $NR/var/lib/q3s/nometabus   # the port's VR profile never lets the GPU sleep
  # SteamVR: 90 Hz, a sharper picture (the Quest 2 has 72 Hz and 65 %) and the 3S's own controllers. Who chose something else keeps it.
  # defaults185 and defaults268 are the port's marks: without them its first start deletes panelscale. sleepnomute: a restart during
-@@ -44,6 +63,8 @@ M=$NR/var/lib/q3s/ctlmodel; ! grep -qx oculus_quest_plus_controller_ $M 2>/dev/n
+@@ -44,6 +64,8 @@ M=$NR/var/lib/q3s/ctlmodel; ! grep -qx oculus_quest_plus_controller_ $M 2>/dev/n
  for d in vrhz=90 panelscale=80 ctlmodel=oculus_quest_plus_q3s_ defaults185= defaults268= sleepnomute=; do
    [ -e $NR/var/lib/q3s/${d%%=*} ] || echo ${d#*=} > $NR/var/lib/q3s/${d%%=*}
  done
-+# Quest 3: until games are known to run, Proton says why one did not ("Send a game report" in the PC window). It costs a little speed.
-+[ ! -e $Q/quest3 ] || [ -e $NR/var/lib/q3s/gamelog.asked ] || touch $NR/var/lib/q3s/gamelog $NR/var/lib/q3s/gamelog.asked
++# Quest 3: Proton's log was on until the first game ran. It costs speed: off again, once.
++[ ! -e $NR/var/lib/q3s/gamelog.asked ] || rm -f $NR/var/lib/q3s/gamelog $NR/var/lib/q3s/gamelog.asked
  rm -f /dev/mem   # nothing may read the Quest 2's register addresses here
  
  # Nobody else may touch the link the disk is on.
-@@ -157,8 +178,23 @@ ln -sf ../q3s-adb.service $W/multi-user.target.wants/
+@@ -157,8 +179,23 @@ ln -sf ../q3s-adb.service $W/multi-user.target.wants/
  
  mkdir -p $W/sysinit.target.wants; ln -sf ../q3s-console.service ../q3s-watch.service $W/sysinit.target.wants/
  # Sound: the DSP plays only for Qualcomm's Android libraries, so a small Android root (--add, /android) holds them.
@@ -2788,7 +3116,7 @@ index c063aa0..7a9f26d 100644
    cat > $W/q3s-sound.service <<'UNIT'
  [Unit]
  Description=Quest 3S: audio DSP and speakers
-@@ -171,6 +207,7 @@ RestartSec=10
+@@ -171,6 +208,7 @@ RestartSec=10
  StartLimitBurst=3
  UNIT
    ln -sf ../q3s-sound.service $W/multi-user.target.wants/
@@ -2846,6 +3174,28 @@ index 37d7461..243a3f9 100644
      try:
          while answer(disk, link):
              pass
+diff --git a/tools/test_background.py b/tools/test_background.py
+index 2f26c7a..cb657d5 100644
+--- a/tools/test_background.py
++++ b/tools/test_background.py
+@@ -157,7 +157,7 @@ def run(sizes, used, minutes, change=None):
+     code = re.sub(r'\ndef in_use\(\):.*?return used\n', '\n', code, flags=re.S)
+     def in_use(): looks.append(clock[0]); return set(used)
+     import types
+-    P = types.SimpleNamespace(isfile=lambda f: f in files, getsize=lambda f: files[f])
++    P = types.SimpleNamespace(exists=lambda f: False, isfile=lambda f: f in files, getsize=lambda f: files[f])
+     fake = types.SimpleNamespace(path=P, stat=lambda f: types.SimpleNamespace(st_blocks=files[f] // 512), remove=lambda f: files.pop(f), devnull=os.devnull,
+                                  sched_setscheduler=lambda *a: None, sched_param=lambda n: n, SCHED_IDLE=5)
+     ns.update(os=fake, glob=types.SimpleNamespace(glob=lambda p: list(files)), time=types.SimpleNamespace(sleep=sleep, strftime=lambda f: ''), in_use=in_use)
+@@ -260,7 +260,7 @@ print('ok: SteamVR and Steam are read in early, no graphics test in VR')
+ for unit in ('q2shmclean', 'q2klog', 'q2leptonlog', 'q2vraffinity', 'q2pcvr run'):
+     assert re.search(r'ExecStart=.*/usr/bin/%s.*\nCPUAffinity=0-3\n' % unit, init), unit + ': not on the small cores'
+ assert 'taskset -c 0-7 /usr/bin/q2vrrelay' in init, 'the relay of Android games may use every core'
+-assert 'STEAM_LAUNCH_WRAPPER_AFFINITY_LIST=0xfc ' in init and 'AFFINITY_LIST=0x7c' not in init, 'games may use the fastest core'
++assert 'echo 0x3f || echo 0xfc' in init and 'AFFINITY_LIST=0x7c' not in init, 'games may use the fastest core'
+ print('ok: small cores')
+ 
+ # desk-450: logs of real-time programs in memory, copies on the flash
 diff --git a/tools/test_quest3s.py b/tools/test_quest3s.py
 index d43e4e6..a07f8c6 100644
 --- a/tools/test_quest3s.py
