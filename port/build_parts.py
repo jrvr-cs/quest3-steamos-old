@@ -15,7 +15,7 @@ EXTRA = """pinctrl_lpi_dlkm.ko swr_dlkm.ko swr_ctrl_dlkm.ko wcd_core_dlkm.ko aud
 wcd938x_dlkm.ko swr_dmic_dlkm.ko swr_haptics_dlkm.ko hdmi_dlkm.ko wcd937x_dlkm.ko wcd937x_slave_dlkm.ko wcd938x_slave_dlkm.ko
 wsa883x_dlkm.ko lpass_cdc_dlkm.ko lpass_cdc_rx_macro_dlkm.ko lpass_cdc_tx_macro_dlkm.ko lpass_cdc_va_macro_dlkm.ko
 lpass_cdc_wsa_macro_dlkm.ko lpass_cdc_wsa2_macro_dlkm.ko audpkt_ion_dlkm.ko audio_pkt_dlkm.ko snd-soc-max98388.ko snd-soc-ak4333.ko
-snd-usb-audio-qmi.ko slim-qcom-ngd-ctrl.ko machine_dlkm.ko miscfifo.ko dmabuf_reorder.ko powerstate_mgr.ko syncboss_miscfifo.ko
+snd-usb-audio-qmi.ko bam_dma.ko slim-qcom-ngd-ctrl.ko machine_dlkm.ko miscfifo.ko dmabuf_reorder.ko powerstate_mgr.ko syncboss_miscfifo.ko
 syncboss_powerstate.ko syncboss_direct_channel.ko syncboss_timesync.ko syncboss_spi.ko meta_swd.ko""".split()
 LEFT_OUT = set("""ufs_qcom ufshcd_crypto_qti qcom_spss spcom spss_utils pdfu_initiator sensorlock llcc_perfmon usb_f_ccid usb_f_cdev
 usb_f_diag usb_f_gsi usb_f_qdss dcc_v2 core_hang_detect qcom_soc_wdt gh_virt_wdt""".split())

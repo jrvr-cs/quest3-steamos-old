@@ -1155,10 +1155,10 @@ index 8a6927b..1abe8cf 100644
    L "SteamOS: waiting for tools/q3s_serve.py on the PC"
    min=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^q3s_minutes=//p')
 diff --git a/quest3s/sound.sh b/quest3s/sound.sh
-index bd0df06..756745a 100644
+index bd0df06..cbf69d8 100644
 --- a/quest3s/sound.sh
 +++ b/quest3s/sound.sh
-@@ -2,22 +2,44 @@
+@@ -2,22 +2,72 @@
  # /opt/q3s/sound (q3s-sound.service): starts the ADSP with the two Meta programs its audio part waits for, then plays
  # what comes into the pipe /run/q3s-sound (48 kHz, stereo, 16 bit).
  A=/opt/q3s/android
@@ -1178,13 +1178,44 @@ index bd0df06..756745a 100644
 -[ -e $D/driver ] || { echo alarmtimer > $D/driver_override; echo vendor:sensorlock > /sys/bus/platform/drivers_probe; }
 +[ -e /opt/q3s/quest3 ] || [ -e $D/driver ] || { echo alarmtimer > $D/driver_override; echo vendor:sensorlock > /sys/bus/platform/drivers_probe; }
  
- in_android /vendor/bin/pd-mapper & sleep 1
- grep -q running /sys/class/remoteproc/remoteproc0/state || echo 1 > /sys/kernel/boot_adsp/boot
+-in_android /vendor/bin/pd-mapper & sleep 1
+-grep -q running /sys/class/remoteproc/remoteproc0/state || echo 1 > /sys/kernel/boot_adsp/boot
 -sleep 3
-+sleep 3; L "audio processor: $(cat /sys/class/remoteproc/remoteproc0/state)"
- in_android /vendor/bin/audioadsprpcd audiopd &
+-in_android /vendor/bin/audioadsprpcd audiopd &
 -i=0; until grep -q '^ *0 ' /proc/asound/cards; do i=$((i+1)); [ $i -gt 20 ] && { echo "no sound card"; exit 1; }; sleep 1; done
 -mix() { ( in_android /system/bin/tinymix "$@" ) > /dev/null; }
++state=/sys/class/remoteproc/remoteproc0/state
++spf=/sys/bus/platform/drivers/spf-core-platform
++spf_node=soc:spf_core_platform
++deferred=
++in_android /vendor/bin/pd-mapper &
++if [ -e /opt/q3s/quest3 ]; then
++  # An APM request during GLINK bring-up can stall both the audio DSP
++  # and the PMIC channels. Attach the SPF driver after the charger appears.
++  if ! grep -qx running "$state" && [ -e "$spf/$spf_node" ]; then
++    if printf '%s' "$spf_node" > "$spf/unbind"; then
++      deferred=1
++    fi
++  fi
++  in_android /vendor/bin/audioadsprpcd audiopd &
++fi
++sleep 1
++grep -qx running "$state" || echo 1 > /sys/kernel/boot_adsp/boot
++if [ -n "$deferred" ]; then
++  i=0
++  until [ -r /sys/class/power_supply/usb/input_current_limit ] || [ "$i" -ge 12 ]; do
++    sleep 1
++    i=$((i+1))
++  done
++  L "starting the audio service probe after waiting ${i}s for the charger"
++  printf '%s' "$spf_node" > "$spf/bind" || L "could not rebind the audio service driver"
++else
++  sleep 3
++fi
++L "audio processor: $(cat "$state")"
++if [ ! -e /opt/q3s/quest3 ]; then
++  in_android /vendor/bin/audioadsprpcd audiopd &
++fi
 +i=0
 +limit=20
 +[ ! -e /opt/q3s/quest3 ] || limit=40
