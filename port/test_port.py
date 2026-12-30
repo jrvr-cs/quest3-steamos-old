@@ -961,6 +961,30 @@ esac
         assert "Test position tracking" in subprocess.run(["bash", f"{room}/tracking", "live"], capture_output=True, text=True, timeout=30).stdout
 
 
+def test_camera_drivers():
+    script = (PROJECT / "port" / "q3tracking").read_text()
+    part = script[script.index("alone() {"):script.index("files() {")]
+    drivers = re.search(r'DRIVERS="([^"]+)"', script)[1].split()
+    with tempfile.TemporaryDirectory() as room:
+        Path(room, "bin").mkdir()
+        Path(room, "modules").mkdir()
+        for m in drivers:
+            Path(room, "modules", f"{m}.ko").touch()
+        for name in ("insmod", "udevadm"):
+            Path(room, "bin", name).write_text(f'#!/bin/sh\necho {name} "$*" >> {room}/calls\n[ ! -e {room}/broken ] || [ {name} != insmod ]\n')
+            Path(room, "bin", name).chmod(0o755)
+        shell = f'H={room}; RULES={room}/rules; DRIVERS="{" ".join(drivers)}"; say() {{ echo "$*"; }}\n' + part.replace("/proc/modules", "/dev/null").replace("[ -e $m ] || missing", "true || missing").replace("sleep 0.5", ":") + "\ndrivers; echo result $?"
+        run = lambda: subprocess.run(["bash", "-c", shell], env={**os.environ, "PATH": f"{room}/bin:{os.environ['PATH']}"}, capture_output=True, text=True, timeout=30).stdout
+        assert "result 0" in run()
+        calls = Path(room, "calls").read_text().splitlines()
+        at = next(i for i, c in enumerate(calls) if c.endswith("/camera.ko"))
+        assert calls[0] == "udevadm control --reload" and calls[at - 1].endswith("--stop-exec-queue") and calls[at + 1].endswith("--start-exec-queue") and len(calls) == len(drivers) + 3, calls
+        assert Path(room, "rules/60-persistent-v4l.rules").read_text() == "" and 'MODE="0600"' in Path(room, "rules/99-q3s-cameras.rules").read_text()
+        Path(room, "calls").unlink()
+        Path(room, "broken").touch()
+        assert "did not load" in run() and "result 1" in run()
+
+
 def test_late_aiming():
     q3room = program("q3room")
     with tempfile.TemporaryDirectory() as room:

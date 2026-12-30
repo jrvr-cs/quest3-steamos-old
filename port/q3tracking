@@ -2,6 +2,7 @@
 H=/opt/q3s
 RUN=/run/q3s
 LOGS=/var/log/q3s
+RULES=/run/udev/rules.d
 DRIVERS="camcc-anorak videocc-anorak cdsp-loader qsee_ipc_irq_bridge ipclite synx-driver-v2 msm-eva camera"
 say() { echo "q3s-tracking: $*" > /dev/kmsg; echo "$*"; }
 
@@ -9,12 +10,23 @@ programs() {
 	[ ! -d $H/tracker ] || [ ! -f $H/meta/q2/paths ] || { cp -r $H/tracker/. $H/meta/ && chmod -R a+rX $H/meta && chmod 755 $H/meta/q2metapose $H/meta/q3eyesmap $H/meta/q2/q[23]*; }
 }
 
+alone() {
+	mkdir -p $RULES
+	: > $RULES/60-persistent-v4l.rules
+	printf 'SUBSYSTEM=="video4linux|media", OPTIONS+="nowatch", MODE="0600", OWNER="root", GROUP="root", TAG-="uaccess"\n' > $RULES/99-q3s-cameras.rules
+	udevadm control --reload 2>/dev/null
+}
+
 drivers() {
-	local m missing=
+	local m loaded missing=
+	alone
 	for m in $DRIVERS; do
 		grep -q "^${m//-/_} " /proc/modules && continue
 		[ -f "$H/modules/$m.ko" ] || { say "driver $m is not in this image"; return 1; }
-		insmod "$H/modules/$m.ko" || { say "driver $m did not load"; return 1; }
+		[ $m != camera ] || udevadm control --stop-exec-queue 2>/dev/null
+		insmod "$H/modules/$m.ko"; loaded=$?
+		[ $m != camera ] || { sleep 0.5; udevadm control --start-exec-queue 2>/dev/null; }
+		[ $loaded = 0 ] || { say "driver $m did not load"; return 1; }
 	done
 	for i in {1..50}; do
 		missing=
