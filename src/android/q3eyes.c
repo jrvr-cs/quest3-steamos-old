@@ -16,6 +16,7 @@
 #define MAGIC 0x59453351
 #define FASTEST 0.0315
 #define SLOWEST 0.2
+#define WORKERS 4
 
 struct ptr { void *p; long more[3]; };
 struct text { char size, s[23]; };
@@ -49,20 +50,20 @@ static size_t copy_size[2];
 static struct job jobs[2];
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t begin = PTHREAD_COND_INITIALIZER, done = PTHREAD_COND_INITIALIZER;
-static int waiting[2];
+static int waiting[WORKERS];
 
 static struct text text(const char *s) { struct text t = { strlen(s) * 2 }; strncpy(t.s, s, 22); return t; }
 static void nothing(void *f) { }
 static void ended(int number) { stop = 1; }
 static double seconds(int clock) { struct timespec t; clock_gettime(clock, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
-static void draw(const struct job *j)
+static void draw(const struct job *j, int part, int parts)
 {
 	const int w = map->w, h = map->h, gw = map->gw;
 	const float *grid = map->at + (size_t)j->eye * gw * map->gh * 2;
 	const float kx = 65536.0f * j->w / map->source_w, ky = 65536.0f * j->h / map->source_h;
 	const int right = (j->w - 2) << 16, low = (j->h - 2) << 16;
-	for (int y = 0; y < h; y++) {
+	for (int y = h * part / parts; y < h * (part + 1) / parts; y++) {
 		uint32_t *to = j->to + (size_t)y * w * 2 + j->eye * w;
 		const float *up = grid + (size_t)(y / STEP) * gw * 2, *down = up + gw * 2, f = (y % STEP) / (float)STEP;
 		for (int x = 0; x < w; x += STEP) {
@@ -101,15 +102,15 @@ static void draw(const struct job *j)
 
 static void *worker(void *what)
 {
-	const int eye = what != 0;
+	const int me = (int)(long)what;
 	setpriority(PRIO_PROCESS, 0, 10);
 	for (;;) {
 		pthread_mutex_lock(&mutex);
-		while (!waiting[eye]) pthread_cond_wait(&begin, &mutex);
+		while (!waiting[me]) pthread_cond_wait(&begin, &mutex);
 		pthread_mutex_unlock(&mutex);
-		if (jobs[eye].on) draw(&jobs[eye]);
+		if (jobs[me & 1].on) draw(&jobs[me & 1], me >> 1, WORKERS / 2);
 		pthread_mutex_lock(&mutex);
-		waiting[eye] = 0;
+		waiting[me] = 0;
 		pthread_cond_signal(&done);
 		pthread_mutex_unlock(&mutex);
 	}
@@ -229,9 +230,9 @@ static void picture(void *f, void *sets_)
 	if (held[0] || held[1]) {
 		const double taken = moment(*(const uint64_t *)(frames[held[0] ? 0 : 1] + 16), now);
 		pthread_mutex_lock(&mutex);
-		waiting[0] = waiting[1] = 1;
+		for (int i = 0; i < WORKERS; i++) waiting[i] = 1;
 		pthread_cond_broadcast(&begin);
-		while (waiting[0] || waiting[1]) pthread_cond_wait(&done, &mutex);
+		for (int i = 0; i < WORKERS; i++) while (waiting[i]) pthread_cond_wait(&done, &mutex);
 		pthread_mutex_unlock(&mutex);
 		head->time[slot] = taken;
 		__atomic_thread_fence(__ATOMIC_RELEASE);
@@ -243,7 +244,7 @@ static void picture(void *f, void *sets_)
 		delay += now - taken;
 		if (used > slowest) slowest = used;
 		usual = usual ? usual + (used - usual) / 8 : used;
-		between = usual * 2.5 < FASTEST ? FASTEST : usual * 2.5 > SLOWEST ? SLOWEST : usual * 2.5;
+		between = usual * 2 < FASTEST ? FASTEST : usual * 2 > SLOWEST ? SLOWEST : usual * 2;
 		if (!copying && shown == 3 && used > 0.030) {
 			copying = 1;
 			printf("q3eyes: reading is slow (%.0f ms), pictures are copied first\n", used * 1000);
@@ -298,8 +299,7 @@ int main(int argc, char **argv)
 	struct ptr (*provider)(void) = sym(lib, "_ZN3OVR7Sensors11HidlWrapper2v120createCameraProviderEv");
 	struct ptr (*compositor)(void) = sym(lib, "_ZN3OVR7Sensors11HidlWrapper2v122createStreamCompositorEv");
 	pthread_t t;
-	pthread_create(&t, 0, worker, 0);
-	pthread_create(&t, 0, worker, &t);
+	for (long i = 0; i < WORKERS; i++) pthread_create(&t, 0, worker, (void *)i);
 	threads(self().p);
 	void **cameras = provider().p;
 	if (!cameras) { printf("q3eyes: the sensors service does not run\n"); return 1; }

@@ -54,8 +54,8 @@ The LED in the test: blue means the kernel started, green means USB is up, red m
 | Controllers | Buttons work, and both are tracked |
 | Position tracking, tracking cameras | Works: about 800 head positions a second, 2 ms old, all four tracking cameras deliver. Meta's position is the point between the eyes, unlike on some Quest 2 versions, so nothing is added to it. It starts together with SteamOS and starts again by itself, up to three times, if it stops |
 | Boundary | Written, not tried yet: 2 x 2 m around you, or the edge that you draw. It does not know walls or furniture |
-| Late aiming | Written, not tried on the headset yet: every finished SteamVR picture is turned to the newest head position just before it is shown, and a missed picture is replaced by the last one, turned. In a simulation of quick head turns the average (RMS) error fell from about 2 degrees to 0.2 |
-| Colour cameras | Work: a view of the room in SteamVR, upright, in the right size and with the right colours. The headset restarted 35 seconds after they were first switched on; the cause is not certain (see Bluetooth). They now use about a third of the processor time and slow down when the headset is busy |
+| Late aiming | Works: the world stays still in quick head turns. Every finished SteamVR picture is turned to the newest head position just before it is shown, and a missed picture is replaced by the last one, turned. In a simulation of quick head turns the average (RMS) error fell from about 2 degrees to 0.2 |
+| Colour cameras | Work: a view of the room in SteamVR, upright, in the right size and with the right colours. The headset restarted 35 seconds after they were first switched on. With Bluetooth off and a lighter program they ran for 100 seconds without that |
 | Depth sensor | Not ported |
 
 SteamOS restarts the headset into Quest OS after 3 hours, when the cable is unplugged, or when the PC stops answering.
@@ -80,11 +80,11 @@ Firmware updates are blocked three times during this: the kernel refuses the com
 
 ### Tune the tracking
 
-What you see has to be drawn for the place where your head will be when the picture lights up, about 37 ms later. **Tune the tracking** in the PC window corrects what is left: look at something near you in SteamVR, shake your head, and move the right thumbstick up or down until the thing stands still. Press A to keep it. The value is in `/var/lib/q3s/lookahead`, in milliseconds, and counts for the controllers too.
+What you see has to be drawn for the place where your head will be when the picture lights up, about 26 ms later. **Tune the tracking** in the PC window corrects what is left: look at something near you in SteamVR, shake your head, and move the right thumbstick up or down until the thing stands still. Press A to keep it. The value is in `/var/lib/q3s/lookahead`, in milliseconds, and counts for the controllers too.
 
 ### Late aiming
 
-SteamVR has to guess where your head will be 37 ms later, and that guess is wrong whenever a movement starts or stops. The display layer turns every finished picture once more, using the newest head position and the time at which this picture will really light up. It corrects turning only, not leaning. **Late aiming on / off** in the PC window switches it and restarts SteamVR, to compare; `/var/lib/q3s/tw` with `0` in it means off. The window of `5-boot-steamos.bat` shows its numbers every 20 seconds (`q3s-room: pictures in 10 s`).
+SteamVR has to guess where your head will be when a picture lights up, and that guess is wrong whenever a movement starts or stops. The layer measures how long that takes (about 26 ms), and the driver guesses place and direction for that moment. Then the layer turns every finished picture once more, using the newest head position and the time at which this picture will really light up. It corrects turning only, not leaning. **Late aiming on / off** in the PC window switches it and restarts SteamVR, to compare; `/var/lib/q3s/tw` with `0` in it means off. The window of `5-boot-steamos.bat` shows its numbers every 20 seconds (`q3s-room: pictures in 10 s`, and `guesses in 10 s` for how far the head was from where it was expected).
 
 ### After a sudden restart
 

@@ -9,8 +9,9 @@ import time
 POSE, BUTTONS, HAPTIC, AREA = "/dev/shm/q2pose", "/dev/shm/q2ctl", "/dev/shm/q2haptic", "/dev/shm/q3area"
 EYES, DRAW, TUNE, FLOOR, NOTICE = "/run/q3s/eyes.on", "/run/q3s/draw", "/run/q3s/tune", "/run/q3smetafloor", "/run/q3s/notice"
 PICTURES = "/dev/shm/q3eyes"
-AIM, LATE = "/dev/shm/q3aim", "/var/lib/q3s/tw"
+AIM, LAG, LATE = "/dev/shm/q3aim", "/dev/shm/q3lag", "/var/lib/q3s/tw"
 AHEAD = "/var/lib/q3s/lookahead"
+CLOCK = "/sys/class/kgsl/kgsl-3d0/min_clock_mhz"
 SIZE = "/var/lib/q3s/area"
 STATE = "/tmp/q3svr/state"
 LEFT, RIGHT = 0, 1
@@ -307,6 +308,12 @@ def switch(on=None):
     elif os.path.exists(EYES):
         os.unlink(EYES)
     say(f"colour cameras {'on' if on else 'off'}")
+    if running():
+        try:
+            with open(CLOCK, "w") as f:
+                f.write("690" if on else "640")
+        except OSError:
+            pass
 
 
 def state():
@@ -355,26 +362,26 @@ def late():
         subprocess.run(["/usr/bin/q3svr", "start"])
 
 
-def aimed(said, path=AIM):
+def aimed(said, path=AIM, what="pictures"):
     try:
         with open(path) as f:
             text = f.read(400).strip()
     except OSError:
         return said
     if text and text != said:
-        say(f"pictures in 10 s: {text}")
+        say(f"{what} in 10 s: {text}")
     return text
 
 
 def main():
     room, tuner, checked, active, was = Room(), Tuner(notice), 0.0, False, False
-    opened, since, greeted, told, aim = False, 0.0, 0.0, 0.0, ""
+    opened, since, greeted, told, aim, lag = False, 0.0, 0.0, 0.0, "", ""
     while True:
         now = time.monotonic()
         if now - checked > 1:
             checked, was, active = now, active, running()
             if active and now - told > 20:
-                told, aim = now, aimed(aim)
+                told, aim, lag = now, aimed(aim), aimed(lag, LAG, "guesses")
             if active and not was:
                 greeted = now + 15
             if not os.path.exists(EYES):
