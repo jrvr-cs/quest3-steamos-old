@@ -162,7 +162,11 @@ class Spill:
             if os.path.exists(FILE):
                 os.remove(FILE)
             os.close(os.open(FILE, os.O_CREAT | os.O_WRONLY, 0o600))
-            run("chattr", "+C", FILE)
+            try:
+                run("chattr", "-c", FILE)
+                run("chattr", "+C", FILE)
+            except (OSError, subprocess.SubprocessError) as e:
+                say(f"the file on the PC stays a normal one: {str(getattr(e, 'stderr', None) or e).strip()[:120]}")
             run("fallocate", "-l", str(SIZE), FILE)
         self.loop = run("losetup", "--find", "--show", "--sector-size", str(PAGE), "--direct-io=on", FILE)
         number = read("/sys/class/zram-control/hot_add").strip()

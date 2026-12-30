@@ -150,6 +150,7 @@ def steamos(tool, serial, image, log):
             time.sleep(0.2)
         ready.unlink()
         send(tool, serial, image, log)
+        print("SteamVR starts by itself. 7-log.bat shows the live log on the PC.")
         print("Keep this window open: SteamOS's disk is on this PC. Unplugging the cable restarts the headset into Quest OS.")
         server.wait()
     except KeyboardInterrupt:
@@ -165,6 +166,7 @@ def main():
     ap.add_argument("kind", choices=("console", "steamos"))
     ap.add_argument("--basic", action="store_true", help="leave out charging, sound and head tracking")
     ap.add_argument("--desktop", action="store_true", help="start with the desktop instead of SteamVR")
+    ap.add_argument("--log", action="store_true", help="show the text log in the headset during the start instead of the loading picture")
     options = ap.parse_args()
     kind = options.kind
     if kind == "steamos" and not (ROOT / "steamos" / "disk.img").is_file():
@@ -176,7 +178,7 @@ def main():
         print("No charging and no sound: run 2-get-firmware.bat again to copy their files from the headset.")
     if kind == "steamos" and not (ROOT / "extras" / "tracking.tar").is_file():
         print("No position tracking: run 2-get-firmware.bat again to copy its files from the headset.")
-    image = make_image.build(kind, options.basic, options.desktop)
+    image = make_image.build(kind, options.basic, options.desktop, options.log)
     size = make_image.check(image)
     serial = headset_in_fastboot(tool)
     verify(tool, serial, size)

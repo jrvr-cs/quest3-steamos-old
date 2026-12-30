@@ -4080,7 +4080,7 @@ fi
 echo running > $S/state; L "SteamVR running ($([ "$T" = 0 ] && echo 'until stopped: Ctrl+Alt+V, Stop in Steam, or q2vr stop' || echo "for ${T}s"))"
 n=0; VRS=; while :; do
   sleep 1; n=$((n+1))
-  [ -f $S/stop ] && { L "stop requested"; STOPREQ=1; break; }
+  [ -f $S/stop ] && { L "stop requested"; STOPREQ=1; touch $S/asked; break; }
   [ "$T" != 0 ] && [ $n -ge $T ] && break
   # desk-445: its number is known: pgrep looks through every process
   c=; [ -n "$VRS" ] && { read -r c < /proc/$VRS/comm; } 2>/dev/null   # desk-450: the shell reads it itself, no program each second
@@ -4968,9 +4968,17 @@ while :; do
       steam_logged_on || { L "Steam is not logged on - its VR dashboard page asks to sign in"; exit 0; }
       if [ ! -e $S/attach-retried ]; then L "Steam did not attach to SteamVR - restarting SteamVR once"; touch $S/attach-retry $S/attach-retried $S/stop
       else L "Steam did not attach to SteamVR (already retried once)"; fi ) &
+    rm -f $S/asked; BEGAN=$(cut -d. -f1 /proc/uptime)
     /usr/bin/q2vrtest 0 >/dev/null 2>&1
     : > /run/q2loaded; L "SteamVR stopped"
     rm -f $S/start
+    # Quest 3: like on the Frame there is always SteamVR, unless somebody asked for the desktop
+    if [ -e /opt/q3s/quest3 ] && [ "$AUTO" = 1 ] && [ ! -e $S/asked ] && [ ! -e $S/attach-retry ]; then
+      [ $(($(cut -d. -f1 /proc/uptime) - BEGAN)) -lt 90 ] || AGAIN=0
+      AGAIN=$((${AGAIN:-0} + 1))
+      if [ $AGAIN -le 3 ]; then L "SteamVR ended by itself: starting it again ($AGAIN of 3)"; sleep 3; touch $S/start
+      else L "SteamVR ended by itself $AGAIN times in a row: the desktop stays"; fi
+    fi
     if [ -e $S/attach-retry ]; then rm -f $S/attach-retry; sleep 3; touch $S/start; fi
   fi
   sleep 0.5
@@ -5396,6 +5404,22 @@ def steam_mode():
         if b'-vrgamepadui' in a: return 'VR'
         mode = 'desktop'
     return mode
+class First:
+    """Quest 3: Steam's menu opens by itself once, when Steam has got its page into SteamVR, like on the Frame"""
+    def __init__(s, now, wanted): s.end = now + 240 if wanted else 0; s.since = None
+    def step(s, now, there, open_, game):
+        if not s.end: return False
+        if open_ or game or now > s.end: s.end = 0; return False
+        if not there: s.since = None; return False
+        if s.since is None: s.since = now
+        if now - s.since < 3: return False
+        s.end = 0; return True
+first = First(time.time(), os.path.exists('/opt/q3s/quest3') and not os.path.exists('/var/lib/q2/nofirstmenu'))
+def first_menu(now):
+    if not first.end: return
+    try: game = open('/run/q2game').read().strip()
+    except OSError: game = ''
+    if first.step(now, any(exists(k) for k in STEAM_KEYS[:3]), visible(), game): toggle('Steam is ready')
 def check_opening(now):
     if opening.due is None: return
     r = opening.step(now, visible())
@@ -5580,7 +5604,7 @@ def step():
         if r[0] != asked:
             asked = r[0]
             if r[1] == 'dash': toggle('headset buttons')
-        check_opening(now)
+        check_opening(now); first_menu(now)
         if opening.due is None: menu_mark(bool(visible()))
         if not power_menu and now - beat > 1.0:                   # q2buttons: we are here, only without a power menu
             beat = now
@@ -5680,6 +5704,37 @@ import fcntl, mmap, os, struct, sys, time
 
 OUT = []
 KLOG = [0]
+def loading_parts(b):
+    # port/q3loading's file -> the picture and the pieces of the bar, each [(place, grey levels)]
+    at = 4; parts = []
+    for _ in range(struct.unpack_from('<I', b)[0]):
+        rows = []; n = struct.unpack_from('<I', b, at)[0]; at += 4
+        for _ in range(n):
+            place, size = struct.unpack_from('<II', b, at); at += 8
+            rows.append((place, b[at:at + size])); at += size
+        parts.append(rows)
+    return parts
+LOADTIME = '/var/lib/q2/loadtime'
+def loading_time():
+    try: return min(180, max(30, int(open(LOADTIME).read())))
+    except (OSError, ValueError): return 50
+class Bar:
+    """the Quest 3's loading picture in its scanout buffer; the bar shows how far the start is, by the time it took last time"""
+    GREY = [bytes((g, g, g, 255)) for g in range(256)]
+    def __init__(s, m, w, pitch, parts, whole, clock=lambda: float(open('/proc/uptime').read().split()[0])):
+        s.m = m; s.w = w; s.pitch = pitch; s.parts = parts; s.whole = whole; s.clock = clock; s.done = 1; s.put(parts[0]); s.step()
+    def put(s, rows):
+        for place, row in rows:
+            a = place // s.w * s.pitch + place % s.w * 4; s.m[a:a + 4 * len(row)] = b''.join([s.GREY[g] for g in row])
+    def step(s):
+        n = len(s.parts) - 1; want = 1 + min(n - 1, int(n * max(0.0, s.clock() - 5) / (s.whole - 5)))
+        while s.done < want: s.put(s.parts[s.done]); s.done += 1
+    def end(s, reached):
+        if reached:
+            try: open(LOADTIME, 'w').write('%d' % s.clock())
+            except OSError: pass
+        s.m.close()
+
 def P(s=''):
     print(s); OUT.append(s)
     if KLOG[0] > 0 and s.startswith('kmsd: '):
@@ -6301,6 +6356,23 @@ def serve(fd, info):
             P('kmsd: no loading picture: %s' % e)
             if load: drop_fbs([load])
             load = None
+    # Quest 3: its picture is drawn into the buffer here, turned for each eye (port/q3loading), and the bar grows until SteamVR is there
+    bar = None
+    if quest3 and not moving and not os.path.exists('/run/q2loaded'):
+        try:
+            for _ in range(30):
+                if os.path.exists('/run/q2loading'): break
+                time.sleep(0.1)
+            import mmap as mmap_
+            parts_ = loading_parts(open('/run/q2loading', 'rb').read())
+            h_, p_, s_, f_ = mkfb(W, H); load = [h_, f_, -1]
+            at_ = struct.unpack_from('<Q', ioctl(fd, IOWR(0xB3, 16), struct.pack('<IIQ', h_, 0, 0)), 8)[0]
+            bar = Bar(mmap_.mmap(fd, s_, offset=at_), W, p_, parts_, loading_time())
+            P('kmsd: loading picture shown, SteamVR took %d s last time' % bar.whole)
+        except Exception as e:
+            P('kmsd: no loading picture: %s' % e)
+            if load: drop_fbs([load])
+            load = None; bar = None
     conarr = (ctypes.c_uint32 * 1)(con['id'])
     t0 = time.time()
     if q3s:   # its driver refuses this call (EINVAL); the mode goes with the two planes below
@@ -6526,7 +6598,9 @@ def serve(fd, info):
             try: atomic(fd, pair_req(split, fb, W, H), 0)
             except OSError as e: P('kmsd: the loading picture stays: %s' % e); load_until = time.monotonic() + 5; return
         subprocess.run(['pkill', '-9', '-x', 'q2logo'], capture_output=True)
+        if bar: bar.end(not show)
         drop_fbs([load]); load = None
+        if quest3: open('/run/q2loaded', 'w').close()
         if show and queued is not None and not blanked:
             k = queued; queued = None
             if not flip(k): vcl.sendall(('S %d\n' % k).encode())
@@ -6626,6 +6700,7 @@ def serve(fd, info):
             rl = [srv, vsrv, csrv, fd] + ([vcl] if vcl else [])
             if load and vr and vr['kind'] == 'vr' and onscreen is not None: load_end(False)
             elif load and (blanked or time.monotonic() > load_until or os.path.exists('/run/q2loaded')): load_end(True)
+            if load and bar: bar.step()
             rd, _, _ = select.select(rl, [], [], 0.05 if hz_req else 0.2 if load else 5.0)
             if csrv in rd:
                 c, _ = csrv.accept(); c.settimeout(1.0)

@@ -188,7 +188,11 @@ if [ -d /android ] || { [ -e /etc/quest3 ] && ! grep -q quest3_basic=1 /proc/cmd
     cp /etc/q3extras $Q/extras; cp /etc/q3stone $Q/q3stone; cp /etc/q3headcal $NR/usr/bin/q3headcal; chmod 755 $Q/extras $Q/q3stone $NR/usr/bin/q3headcal
     printf '[Unit]\nDescription=Quest 3: files for charging and sound from the PC\n[Service]\nExecStart=/opt/q3s/extras\nRestart=on-failure\nRestartSec=3\n' > $W/q3s-extras.service
     printf '[Unit]\nDescription=Quest 3: head rotation\n[Service]\nExecStart=/usr/bin/q3sheadtrack\nRestart=on-failure\nRestartSec=20\nStandardOutput=null\n' > $W/q3s-motion.service
-    ( cd /run; : > q3sloaded )   # SteamVR starts by itself: the desktop until then, not the Quest 2's loading picture
+    # a loading picture until SteamVR is there; quest3_log=1 (5-boot-steamos.bat --log): the log, then the desktop
+    ! grep -qE 'quest3_log=1|q3s_vrauto=0' /proc/cmdline || ( cd /run; : > q3sloaded )
+    cp /etc/q3loading $Q/loading; cp /etc/q3loading.gz $Q/loading.gz; chmod 755 $Q/loading
+    printf '[Unit]\nDescription=Quest 3: loading picture\nDefaultDependencies=no\nAfter=local-fs.target\n[Service]\nType=oneshot\nExecStart=/opt/q3s/loading\n' > $W/q3s-loading.service
+    ln -sf ../q3s-loading.service $W/sysinit.target.wants/
     # position tracking from the start, the boundary with the switch for the colour cameras, and their picture in SteamVR
     cp /etc/q3room $Q/room; cp /etc/q3view $Q/view; cp /etc/q3memory $Q/memory; chmod 755 $Q/room $Q/view $Q/memory
     printf '[Unit]\nDescription=Quest 3: memory for games\n[Service]\nExecStart=/opt/q3s/memory\nRestart=on-failure\nRestartSec=20\nStandardOutput=null\n' > $W/q3s-memory.service

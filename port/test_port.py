@@ -1471,13 +1471,113 @@ def test_game_speed():
     assert "lru_gen/enabled" in text["etc/q3s-hardware"] and "q3s-game: " in text["etc/q3s-hardware"]
 
 
+def test_loading_picture():
+    files = steamos_files()
+    code, art = files["etc/q3loading"][0].decode(), files["etc/q3loading.gz"][0]
+    root, start = files["etc/q3s"][0].decode(), files["init"][0].decode()
+    assert "ExecStart=/opt/q3s/loading" in root and "../q3s-loading.service $W/sysinit.target.wants/" in root
+    assert '"/run/q3sloading"' in code and "'/run/q3sloading'" in installed("q3skms")
+    space = {"__name__": "loading"}
+    exec(compile(code, "q3loading", "exec"), space)
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder, "loading.gz")
+        path.write_bytes(art)
+        parts = space["patches"](str(path), 144, 21.0)
+    packed = space["pack"](parts)
+    assert len(parts) == 41 and all(parts)
+    kms = installed("q3skms")
+    there = {"struct": struct}
+    exec(kms[kms.index("def loading_parts("):kms.index("\ndef ", kms.index("class Bar:"))], there)
+    read = there["loading_parts"](packed)
+    assert read == parts
+    wide, high, pitch = 4128, 2208, 4128 * 4 + 64
+    screen, now = bytearray(pitch * high), [5.0]
+
+    class Screen(bytearray):
+        def close(self):
+            pass
+    screen = Screen(pitch * high)
+    bar = there["Bar"](screen, wide, pitch, read, 50, lambda: now[0])
+    assert bar.done == 1
+    lit = [y for y in range(high) if any(screen[y * pitch:y * pitch + wide * 4])]
+    assert 700 < lit[0] and lit[-1] < 1500
+    for left, right in ((0, 2064), (2064, 4128)):
+        columns = [x for x in range(left, right, 4) if any(screen[y * pitch + x * 4] for y in range(lit[0], lit[-1], 4))]
+        middle = (columns[0] + columns[-1]) / 2 - left
+        assert abs(middle - (1032 - 144 if left else 1032 + 144)) < 70, (left, middle)
+    now[0] = 27.5
+    bar.step()
+    assert 18 <= bar.done <= 22
+    now[0] = 500
+    bar.step()
+    assert bar.done == 40
+    with tempfile.TemporaryDirectory() as folder:
+        there["LOADTIME"] = folder + "/loadtime"
+        assert there["loading_time"]() == 50
+        now[0] = 47.6
+        bar.end(True)
+        assert there["loading_time"]() == 47
+    assert "start_screen" in start and "quest3_log=1" in start and "quest3_log=1" in root
+
+
+def test_steamvr_stays():
+    daemon = installed("q3svrd")
+    part = daemon[daemon.index("    rm -f $S/asked; BEGAN="):daemon.index("    if [ -e $S/attach-retry ]; then rm -f")]
+    part = part.replace("/opt/q3s/quest3", "$S/quest3").replace("/usr/bin/q3svrtest 0", "game").replace("/run/q3sloaded", "$S/loaded").replace("sleep 3", ":").replace("/proc/uptime", "$S/uptime")
+
+    def go(turns, auto=1):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "quest3").touch()
+            lines = [f'S={folder}; AUTO={auto}; NOW=100; L() {{ echo "$*"; }}', 'echo "$NOW.5 1" > $S/uptime',
+                     'game() { NOW=$((NOW + LASTS)); echo "$NOW.5 1" > $S/uptime; [ -z "$ASK" ] || touch $S/asked; }']
+            for lasts, ask in turns:
+                lines += [f"LASTS={lasts}; ASK={ask}; rm -f $S/start", part, '[ -e $S/start ] && echo again || echo desktop']
+            return [x for x in subprocess.run(["bash", "-c", "\n".join(lines)], capture_output=True, text=True).stdout.split("\n") if x in ("again", "desktop")]
+    assert go([(500, "")]) == ["again"] and go([(500, "1")]) == ["desktop"] and go([(500, "")], 0) == ["desktop"]
+    assert go([(10, "")] * 4) == ["again"] * 3 + ["desktop"]
+    assert go([(10, ""), (10, ""), (300, ""), (10, ""), (10, "")]) == ["again"] * 5
+    dash = installed("q3svrdash")
+    space = {}
+    exec(dash[dash.index("class First:"):dash.index("\nfirst = First(")], space)
+    first = space["First"](0, True)
+    assert not first.step(1, False, False, "") and not first.step(2, True, False, "") and first.step(6, True, False, "") and not first.step(9, True, False, "")
+    for open_, game in ((True, ""), (False, "1533390")):
+        other = space["First"](0, True)
+        assert not other.step(1, True, open_, game) and not other.step(9, True, False, "")
+
+
+def test_live_log():
+    import log as live
+    game = re.compile(live.GROUPS["game"], re.I)
+    assert live.wanted("[ 1.0] q3s-game: 40 pictures a second", game, False) and not live.wanted("[ 1.0] q3s-tracking: x", game, False)
+    assert not live.wanted("[ 1.0] q3s-power: blu_max_overlap_us 0", None, False) and live.wanted("[ 1.0] q3s-power: blu_max_overlap_us 0", None, True)
+    was = live.ROOT
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            live.ROOT = Path(folder)
+            assert live.newest() is None
+            place = Path(folder, "logs", "2026-steamos", "x")
+            place.mkdir(parents=True)
+            (place / "kernel.log").write_bytes(b"[ 1.0] q3s-game: one\n[ 2.0] q3s-tracking: two\n")
+            out = io.StringIO()
+            old, sys.stdout = sys.stdout, out
+            try:
+                live.follow(game, False, once=True)
+            finally:
+                sys.stdout = old
+            assert "one" in out.getvalue() and "two" not in out.getvalue()
+        finally:
+            live.ROOT = was
+
+
 def test_direct_start():
     with tempfile.TemporaryDirectory() as d:
         assert "q3s_vrauto" not in make_image.COMMAND["steamos"]
         root = steamos_files()["etc/q3s"][0].decode()
         for name in ("tracking", "room", "view"):
             assert f"$W/q3s-{name}.service" in root and f"../q3s-{name}.service" in root and f"$W/*.wants/q3s-{name}.service" in root
-        assert ": > q3sloaded" in root
+        assert "|| ( cd /run; : > q3sloaded )" in root
+        assert "quest3_log=1" in Path(PROJECT / "tools/make_image.py").read_text()
 
 
 if __name__ == "__main__":

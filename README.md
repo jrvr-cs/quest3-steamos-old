@@ -28,8 +28,9 @@ One exception the scripts cannot control: the Quest 3S port's notes say that hea
 | `2-get-firmware.bat` | Copies the GPU, Wi-Fi and Bluetooth firmware, and the files for charging, sound and position tracking, from your own headset (Quest OS has to be running) |
 | `3-boot-test.bat` | Starts a small test system from RAM. Saves a report in `logs` and shows an alignment screen: set the picture with the volume and power buttons. SteamOS uses those values too |
 | `4-get-steamos.bat` | Downloads SteamOS 0.5.12 from Valve's servers and checks it against Valve's checksum |
-| `5-boot-steamos.bat` | Starts SteamOS from RAM. Keep the window open: the disk is on the PC. SteamVR starts by itself; `5-boot-steamos.bat --desktop` stays on the desktop. `--basic` leaves out charging, sound, head tracking and position tracking |
+| `5-boot-steamos.bat` | Starts SteamOS from RAM and goes straight into SteamVR, with a loading picture until then. Keep the window open: the disk is on the PC. For developers: `--log` shows the text log in the headset instead of the loading picture, `--desktop` stays on the desktop. `--basic` leaves out charging, sound, head tracking and position tracking |
 | `6-window.bat` | Shows SteamOS's desktop in a window on the PC, with mouse and keyboard. Use it to join Wi-Fi. The buttons below the picture start and stop SteamVR and the cameras, centre the view, draw the boundary and run the tests |
+| `7-log.bat` | Shows the headset's log live on the PC: everything, or only SteamVR, games, tracking, the start or errors, or lines with a word of yours (`7-log.bat errors`). The full logs are in `logs` |
 
 Do step 3 before step 4: if the test system does not work, SteamOS will not either.
 
@@ -58,7 +59,7 @@ The LED in the test: blue means the kernel started, green means USB is up, red m
 | Colour cameras | Work: a view of the room in SteamVR, upright, in the right size and with the right colours. The headset restarted 35 seconds after they were first switched on. With Bluetooth off, a lighter program and nothing else opening the camera devices it has not happened again so far. About 30 pictures a second, so moving things are less smooth than under Quest OS |
 | Depth sensor | Not ported |
 
-SteamOS restarts the headset into Quest OS after 3 hours, when the cable is unplugged, or when the PC stops answering.
+SteamOS restarts the headset into Quest OS after 24 hours, when the cable is unplugged, or when the PC stops answering.
 
 ### Head tracking
 

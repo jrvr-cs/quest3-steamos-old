@@ -143,6 +143,14 @@ old_names() {
   umount $R
 }
 
+view() { echo -r 180 -e $(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_shift=//p' | tail -n 1) -T $(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_tilt=//p' | tail -n 1); }
+# Quest 3: a line of text until SteamOS's own loading picture. The log instead with quest3_log=1, or when the start takes too long here.
+start_screen() {
+  if grep -qE 'quest3_log=1|q3s_vrauto=0' /proc/cmdline; then /bin/qscreen $(view) -k > /tmp/qscreen.log 2>&1 & return; fi
+  printf '\n   SteamOS is starting\n' | /bin/qscreen $(view) -s 3 -c 24 -n 3 > /tmp/qscreen.log 2>&1 & SCREEN=$!
+  ( sleep 60; [ -x /bin/qscreen ] || exit; kill $SCREEN; exec /bin/qscreen $(view) -k > /tmp/qscreen.log 2>&1 ) &
+}
+
 steamos() {
   # Wi-Fi, sound, cameras, video, SyncBoss, when the image has their firmware (--add). q3s-sound.service starts the ADSP.
   if [ -e /lib/firmware/adsp.mdt ] || { [ -e /etc/quest3 ] && [ -d /lib/firmware/qca6490 ]; }; then
@@ -152,7 +160,8 @@ steamos() {
     done
     mdev -s
   fi
-  [ -x /bin/qscreen ] && /bin/qscreen $([ -e /etc/quest3 ] && echo -r 180 -e $(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_shift=//p' | tail -n 1) -T $(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_tilt=//p' | tail -n 1) || echo -r 270) -k > /tmp/qscreen.log 2>&1 &   # the log as text, until the desktop is ready (q3skms)
+  if [ -e /etc/quest3 ]; then [ ! -x /bin/qscreen ] || start_screen; else [ -x /bin/qscreen ] && /bin/qscreen -r 270 -k > /tmp/qscreen.log 2>&1 &   # the log as text, until the desktop is ready (q3skms)
+  fi
   ip link set lo up; ip link set usb0 up
   echo 1 > /proc/sys/kernel/panic_on_oops
   if [ "$own" = run ]; then

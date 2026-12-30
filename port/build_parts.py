@@ -119,6 +119,8 @@ def main():
         sys.exit("this kernel lacks: " + " ".join(lost))
     for name in ("q3extras", "q3headcal", "q3tracking", "q3room", "q3view", "q3memory"):
         system[f"etc/{name}"] = (text(PROJECT / "port" / name), 0o100755)
+    system["etc/q3loading"] = (text(PROJECT / "port" / "q3loading"), 0o100755)
+    system["etc/q3loading.gz"] = ((PROJECT / "port" / "loading.gz").read_bytes(), 0o100644)
     system["etc/q3stone"] = (program("q3stone"), 0o100755)
     system["lib/modules/modules.load.late"] = (("\n".join(keep) + "\n").encode(), 0o100644)
     system.pop("usr/bin/qscreen", None)
