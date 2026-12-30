@@ -1,0 +1,26 @@
+name: shader
+on:
+  push:
+    paths: ["patches/quest3-port.patch", ".github/workflows/shader.yml"]
+permissions:
+  contents: read
+jobs:
+  shader:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile the display shader
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends glslang-tools spirv-tools
+          upstream=$(sed -n 's/^ *UPSTREAM: *//p' .github/workflows/build.yml | tr -d '"')
+          git init -q upstream
+          git -C upstream fetch -q --depth 1 https://github.com/Pubert-CS/quest2-steamos.git "$upstream"
+          git -C upstream checkout -q FETCH_HEAD
+          git -C upstream apply ../patches/quest3-port.patch
+          glslangValidator -V --target-env vulkan1.1 -o warp.spv upstream/image/src/layer/q2warp.comp
+          spirv-val --target-env vulkan1.1 warp.spv
+          sha256sum warp.spv
+          xz -9e -k warp.spv
+          base64 -w0 warp.spv.xz | fold -w 3500 | awk '{ printf "::notice title=shader-%02d::%s\n", NR, $0 }'
+          echo "::notice title=shader-sum::$(sha256sum < warp.spv | cut -c1-64)"

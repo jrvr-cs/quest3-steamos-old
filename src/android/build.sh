@@ -15,7 +15,7 @@ stub() {
 	clang $flags -fno-builtin -fPIC -shared -Wl,-soname,$library.so -o "$work/$library.so" "$work/$library.c"
 }
 stub libc stdout printf puts putchar strtod poll read exit _exit strcmp strlen strncpy memset memcpy setvbuf clock_gettime signal fopen fclose fread fseek ftell fflush \
-	malloc realloc ftruncate mmap pthread_create pthread_mutex_lock pthread_mutex_unlock pthread_cond_wait pthread_cond_signal pthread_cond_broadcast
+	malloc realloc ftruncate mmap pthread_create pthread_mutex_lock pthread_mutex_unlock pthread_cond_wait pthread_cond_signal pthread_cond_broadcast setpriority
 stub libm sin fmin
 stub libdl dlopen dlsym dlerror
 stub liblog __android_log_set_logger __android_log_stderr_logger

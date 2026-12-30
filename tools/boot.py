@@ -12,6 +12,7 @@ from common import PRODUCT, ROOT, fastboot, fastboot_devices, find_tool, getvar,
 
 HEADSET = "fe80::51:33ff:fe53:1"
 REPORT_PORT = 10808
+LAST_WORDS = "for f in /sys/fs/pstore/*; do [ -f $f ] && echo == $f && cat $f; done; for p in ro.boot.bootreason sys.boot.reason sys.boot.reason.last persist.sys.boot.reason.history; do echo == $p; getprop $p; done; echo == uptime; cat /proc/uptime"
 
 
 def ask(question):
@@ -28,6 +29,17 @@ def wait_for_fastboot(tool, seconds):
     return []
 
 
+def last_words(adb, serial):
+    code, text = run([adb, "-s", serial, "shell", LAST_WORDS], 40)
+    if code in (124, 127) or not text.strip():
+        return None
+    log = new_log("last-restart")
+    (log / "last-restart.txt").write_text(redact(text), encoding="utf-8")
+    kept = "== /sys/fs/pstore/" in text
+    print("Saved why the headset last restarted" + (", with its last messages." if kept else ". It kept no messages."))
+    return log
+
+
 def headset_in_fastboot(tool):
     found = fastboot_devices(tool)
     if not found:
@@ -37,6 +49,7 @@ def headset_in_fastboot(tool):
         if len(ready) == 1:
             if not ask("The headset is in Quest OS. Restart it into its bootloader now?"):
                 sys.exit("Nothing was done.")
+            last_words(adb, ready[0])
             run([adb, "-s", ready[0], "reboot", "bootloader"])
             found = wait_for_fastboot(tool, 60)
     if len(found) != 1:

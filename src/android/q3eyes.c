@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -13,6 +14,8 @@
 #define STEP 16
 #define HEAD 4096
 #define MAGIC 0x59453351
+#define FASTEST 0.0315
+#define SLOWEST 0.2
 
 struct ptr { void *p; long more[3]; };
 struct text { char size, s[23]; };
@@ -40,7 +43,7 @@ static int (*unlock)(void *, int *);
 static void (*describe)(void *, uint32_t *);
 static volatile int stop;
 static int sets, total, shown, failed, copying, words;
-static double last, busy, delay, slowest;
+static double last, busy, delay, slowest, between = FASTEST, usual;
 static uint8_t *copy[2];
 static size_t copy_size[2];
 static struct job jobs[2];
@@ -52,7 +55,6 @@ static struct text text(const char *s) { struct text t = { strlen(s) * 2 }; strn
 static void nothing(void *f) { }
 static void ended(int number) { stop = 1; }
 static double seconds(int clock) { struct timespec t; clock_gettime(clock, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
-static uint8_t byte(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
 static void draw(const struct job *j)
 {
@@ -71,19 +73,27 @@ static void draw(const struct job *j)
 			}
 			float u0 = p[0] + (q[0] - p[0]) * f, u1 = p[2] + (q[2] - p[2]) * f, v0 = p[1] + (q[1] - p[1]) * f, v1 = p[3] + (q[3] - p[3]) * f;
 			int u = u0 * kx, v = v0 * ky, du = (u1 - u0) * kx / STEP, dv = (v1 - v0) * ky / STEP;
+			if (u < 0 || v < 0 || u + du * STEP < 0 || v + dv * STEP < 0 || u >= right || v >= low || u + du * STEP >= right || v + dv * STEP >= low) {
+				for (int i = 0; i < STEP; i++) to[x + i] = 0xff000000;
+				continue;
+			}
+			int light[STEP], blue[STEP] = { 0 }, red[STEP] = { 0 };
 			for (int i = 0; i < STEP; i++, u += du, v += dv) {
-				if (u < 0 || v < 0 || u >= right || v >= low) { to[x + i] = 0xff000000; continue; }
-				int a = u >> 16, b = v >> 16;
+				const int a = u >> 16, b = v >> 16;
 				const uint8_t *s = j->y + (size_t)b * j->row + a;
-				int l = (s[0] + s[1] + s[j->row] + s[j->row + 1] + 2) >> 2, r = l, g = l, z = l;
-				if (j->cb) {
-					size_t c = (size_t)(b >> 1) * j->crow + (a >> 1) * j->cpixel;
-					int cb = j->cb[c] - 128, cr = j->cr[c] - 128;
-					r += (359 * cr) >> 8;
-					g -= (88 * cb + 183 * cr) >> 8;
-					z += (454 * cb) >> 8;
-				}
-				to[x + i] = 0xff000000 | byte(r) << 16 | byte(g) << 8 | byte(z);
+				light[i] = s[0] + s[j->row + 1];
+				if (i & 1 || !j->cb) continue;
+				const size_t c = (size_t)(b >> 1) * j->crow + (a >> 1) * j->cpixel;
+				blue[i] = blue[i + 1] = j->cb[c] - 128;
+				red[i] = red[i + 1] = j->cr[c] - 128;
+			}
+			for (int i = 0; i < STEP; i++) {
+				const int l = light[i] >> 1;
+				int r = l + ((359 * red[i]) >> 8), g = l - ((88 * blue[i] + 183 * red[i]) >> 8), z = l + ((454 * blue[i]) >> 8);
+				r = r < 0 ? 0 : r > 255 ? 255 : r;
+				g = g < 0 ? 0 : g > 255 ? 255 : g;
+				z = z < 0 ? 0 : z > 255 ? 255 : z;
+				to[x + i] = 0xff000000 | r << 16 | g << 8 | z;
 			}
 		}
 	}
@@ -92,6 +102,7 @@ static void draw(const struct job *j)
 static void *worker(void *what)
 {
 	const int eye = what != 0;
+	setpriority(PRIO_PROCESS, 0, 10);
 	for (;;) {
 		pthread_mutex_lock(&mutex);
 		while (!waiting[eye]) pthread_cond_wait(&begin, &mutex);
@@ -194,7 +205,7 @@ static void picture(void *f, void *sets_)
 	const uint32_t *frames[2] = { 0, 0 };
 	sets++;
 	total++;
-	if (now - last < 0.030) return;
+	if (now - last < between) return;
 	last = now;
 	for (int i = 0; i < count && i < 10; i++) {
 		const uint32_t *frame = (const uint32_t *)(s + 8 + i * 0x68);
@@ -231,6 +242,8 @@ static void picture(void *f, void *sets_)
 		busy += used;
 		delay += now - taken;
 		if (used > slowest) slowest = used;
+		usual = usual ? usual + (used - usual) / 8 : used;
+		between = usual * 2.5 < FASTEST ? FASTEST : usual * 2.5 > SLOWEST ? SLOWEST : usual * 2.5;
 		if (!copying && shown == 3 && used > 0.030) {
 			copying = 1;
 			printf("q3eyes: reading is slow (%.0f ms), pictures are copied first\n", used * 1000);
@@ -312,7 +325,7 @@ int main(int argc, char **argv)
 		if (known.cameras.from == known.cameras.to) known = ((struct metadata (*)(void *))((void **)stream[0])[2])(stream);
 		if (!total && now - from > 15) { printf("q3eyes: no picture in 15 s\n"); break; }
 		if (now - said >= 5) {
-			printf("q3eyes: %d picture pairs, %d shown, %.1f ms work (longest %.1f), %.1f ms old when they arrive\n", sets, shown, shown ? busy / shown * 1000 : 0, slowest * 1000, shown ? delay / shown * 1000 : 0);
+			printf("q3eyes: %d picture pairs, %d shown, %.1f ms work (longest %.1f), %.1f ms old when they arrive, at most %.0f a second\n", sets, shown, shown ? busy / shown * 1000 : 0, slowest * 1000, shown ? delay / shown * 1000 : 0, 1 / between);
 			sets = shown = 0;
 			busy = delay = slowest = 0;
 			said = now;

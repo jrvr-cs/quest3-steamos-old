@@ -8,6 +8,7 @@ import time
 POSE, BUTTONS, HAPTIC, AREA = "/dev/shm/q2pose", "/dev/shm/q2ctl", "/dev/shm/q2haptic", "/dev/shm/q3area"
 EYES, DRAW, TUNE, FLOOR, NOTICE = "/run/q3s/eyes.on", "/run/q3s/draw", "/run/q3s/tune", "/run/q3smetafloor", "/run/q3s/notice"
 PICTURES = "/dev/shm/q3eyes"
+AIM = "/dev/shm/q3aim"
 AHEAD = "/var/lib/q3s/lookahead"
 SIZE = "/var/lib/q3s/area"
 STATE = "/tmp/q3svr/state"
@@ -332,13 +333,26 @@ def shown():
         return 0
 
 
+def aimed(said, path=AIM):
+    try:
+        with open(path) as f:
+            text = f.read(400).strip()
+    except OSError:
+        return said
+    if text and text != said:
+        say(f"pictures in 10 s: {text}")
+    return text
+
+
 def main():
     room, tuner, checked, active, was = Room(), Tuner(notice), 0.0, False, False
-    opened, since, greeted = False, 0.0, 0.0
+    opened, since, greeted, told, aim = False, 0.0, 0.0, 0.0, ""
     while True:
         now = time.monotonic()
         if now - checked > 1:
             checked, was, active = now, active, running()
+            if active and now - told > 20:
+                told, aim = now, aimed(aim)
             if active and not was:
                 greeted = now + 15
             if not os.path.exists(EYES):

@@ -226,7 +226,7 @@ index 063220d..b857746 100644
  		hmd = new Q2Hmd();
  		bool ok = g_host->TrackedDeviceAdded("Q2HMD-0001", TrackedDeviceClass_HMD, hmd);
 diff --git a/image/src/init/init b/image/src/init/init
-index c408488..0f61e94 100644
+index c408488..3bed4da 100644
 --- a/image/src/init/init
 +++ b/image/src/init/init
 @@ -1433,7 +1433,7 @@ fi
@@ -457,6 +457,15 @@ index c408488..0f61e94 100644
      srcpx, diff = min(((v, max(abs(((cvt(v) >> s) & 255) - ((centre >> s) & 255)) for s in (0, 8, 16))) for v in srcs), key=lambda x: x[1])
      log('self-test %d: first full frame %.0f ms, border %s, centre %08x vs source %08x' %
          (attempt + 1, tfull * 1000, 'ok' if not bad else 'WRONG %s' % bad, centre, cvt(srcpx)))
+@@ -3007,7 +3104,7 @@ while True:
+         if v != vr_on:
+             vr_on = v
+             log('SteamVR %s the panel' % ('has' if v else 'released'))
+-            if os.path.isdir('/opt/q3s'): gpu_floor(545 if v else 350 if D and D['on'] else 285)   # at 317 MHz SteamVR's own picture takes 9.5 ms
++            if os.path.isdir('/opt/q3s'): gpu_floor((640 if os.path.exists('/opt/q3s/quest3') else 545) if v else 350 if D and D['on'] else 285)   # at 317 MHz SteamVR's own picture takes 9.5 ms; the Quest 3 also aims it again
+             if not v:                     # back to the desktop: redraw everything
+                 upload(0, 0, CW, CH)
+                 if EGLMODE:
 @@ -3052,7 +3149,12 @@ while True:
          cur_last = cp; ncur += 1
      now = time.time()
@@ -578,7 +587,7 @@ index c408488..0f61e94 100644
  # of GPU a frame; it stalled to ~9 fps only under Facet), 2 = plain shader copy (exact pixels, ~2.0 ms), 1 = timewarp
  # (render pose held per tick, re-aimed at the newest pose; resamples the finished picture)
 -export Q2VR_TW=$(cat /var/lib/q2/tw 2>/dev/null | tr -cd 0-9 | grep . || echo 0)
-+export Q2VR_TW=$([ -e /opt/q3s/quest3 ] && echo 0 || cat /var/lib/q2/tw 2>/dev/null | tr -cd 0-9 | grep . || echo 0)
++export Q2VR_TW=$(cat /var/lib/q2/tw 2>/dev/null | tr -cd 0-9 | grep . || { [ -e /opt/q3s/quest3 ] && echo 1 || echo 0; })   # the Quest 3 aims each picture again right before it is shown: its light comes 37 ms after SteamVR's guess
  # desk-433: size of the rendered view, % of Meta's own (100-130); the extra keeps its black edges out of sight
  export Q2VR_FOV=$(cat /var/lib/q2/fov 2>/dev/null | tr -cd 0-9 | grep . || echo 110)
  ${TUPRIO:+export TU_KGSL_PRIO=$TUPRIO}
@@ -1137,10 +1146,207 @@ index e5b1066..e2c60be 100644
  	int r = real(handle, options);
  	if (!r && known) *skip = 1;
 diff --git a/image/src/layer/q2vrdisplay.c b/image/src/layer/q2vrdisplay.c
-index cfe83a1..98ab0ff 100644
+index cfe83a1..47ae1d3 100644
 --- a/image/src/layer/q2vrdisplay.c
 +++ b/image/src/layer/q2vrdisplay.c
-@@ -1060,7 +1060,8 @@ static void kms_setup(struct dev *d, struct swapchain *c)
+@@ -231,6 +231,7 @@ static qthread g_vbthr;
+ static int g_vbstarted;
+ static uint8_t *shm_map(void);
+ static void tw_tick(uint64_t tick, uint64_t tns);
++struct swapchain; static int tw_q3(void); static void tw_again(struct swapchain *c, uint32_t i, int kk), tw_done(struct swapchain *c, int kk), tw_shown(struct swapchain *c, int k, uint64_t ft);
+ // The panel's real refresh (q2blit -V publishes it in the frame header: [8..9] last refresh start ns, [10] period ns).
+ // Our vblank ticks land on real refresh starts, every Nth one for DHZ = panel rate / N (90 Hz panel: 45 Hz -> N = 2),
+ // so each frame stays on the panel for exactly N refreshes.  Without that info: a free-running DHZ timer.
+@@ -371,6 +372,7 @@ struct swapchain {
+ 	int kqstreak; volatile uint64_t ktrims; // desk-371: frames in a row that queued behind an unfinished flip; drops
+ 	int held; int qr[MAXIMG * 2];          // desk-369: image of the newest finished frame (-1 none); queue entry is a re-warp
+ 	volatile uint64_t rewarps, rwskip; qthread twthr;
++	volatile uint64_t ktsub[4], kflip[4], kvsoon, kvtime, kvlate, kvn; volatile int64_t kgpu, kgpu2, kmargin; volatile int krw[4];   // Quest 3: when a frame was handed over, the refresh it should make, how often that was right; GPU time and spare time (ns)
+ 	// desk-374 direct: the swapchain images ARE the scanout buffers (linear images on the same dma-bufs) - no copy
+ 	int direct, kfd2[4], kpitch, keshift; long long ksize; VkCommandBuffer dcmd[4];
+ };
+@@ -423,7 +425,12 @@ static void *worker_thread(void *arg)
+ 		int i = c->q[c->qh % (MAXIMG * 2)]; uint64_t pid = c->qid[c->qh % (MAXIMG * 2)]; int kk = c->qk[c->qh % (MAXIMG * 2)];
+ 		int rw = c->qr[c->qh % (MAXIMG * 2)]; c->qh++;
+ 		pthread_mutex_unlock(&c->lock);
+-		VkResult fr = d->WaitForFences(d->dev, 1, &c->fence[i], VK_TRUE, 2000000000ull);
++		VkResult fr = VK_TIMEOUT;
++		if (c->tw && kk >= 0 && tw_q3()) {
++			for (int t = 0; t < 40 && fr == VK_TIMEOUT; t++) { fr = d->WaitForFences(d->dev, 1, &c->fence[i], VK_TRUE, 1000000ull); if (fr == VK_TIMEOUT) tw_again(c, (uint32_t)i, kk); }
++			if (!fr) tw_done(c, kk);
++		}
++		if (fr) fr = d->WaitForFences(d->dev, 1, &c->fence[i], VK_TRUE, 2000000000ull);
+ 		if (fr) {   // desk-177 (review): never hand an unfinished copy to the display - wait once more, else drop the frame
+ 			qlog("frame copy fence wait failed (%d)%s", (int)fr, kk >= 0 ? " - waiting again before the flip" : "");
+ 			if (kk >= 0 && d->WaitForFences(d->dev, 1, &c->fence[i], VK_TRUE, 2000000000ull) != VK_SUCCESS) {
+@@ -637,6 +644,7 @@ static void *kms_reader(void *arg)
+ 					while (*q >= '0' && *q <= '9') ft = ft * 10 + (uint64_t)(*q++ - '0');
+ 					uint64_t nw = now_ns(); if (!ft || ft > nw || nw - ft > 100000000ull) ft = nw;   // sanity: must be a recent MONOTONIC time
+ 					if (c->ktns[k] && ft > c->ktns[k]) { uint64_t b = (ft - c->ktns[k]) / 1000000ull; c->t2p_hist[b > 47 ? 47 : b]++; }
++					if (c->tw && tw_q3()) tw_shown(c, k, ft);
+ 					g_flip_ns = ft; __atomic_add_fetch(&g_flip_seq, 1, __ATOMIC_RELEASE);
+ 				} else { c->kstate[k] = 0; c->kskips++; }
+ 				if (c->kpid[k] > c->done_id) c->done_id = c->kpid[k];   // present-wait: done when it reached (or was replaced on) the panel
+@@ -668,7 +676,10 @@ static int fmt_is_srgb(VkFormat f) { return f == VK_FORMAT_B8G8R8A8_SRGB || f ==
+ #define TW_RSQ 2.25f   // r^2 range of table 0 (the panel corners are near 1.4); table 1 covers r in [0, 1.5]
+ static float tw_cr10(float rsq)
+ {
+-	static const float LA[11] = { 1.0f, 1.0374f, 1.0810f, 1.1330f, 1.1970f, 1.2754f, 1.3771f, 1.5133f, 1.7018f, 1.9732f, 2.3f };
++	static const float Q2K[11] = { 1.0f, 1.0374f, 1.0810f, 1.1330f, 1.1970f, 1.2754f, 1.3771f, 1.5133f, 1.7018f, 1.9732f, 2.3f };
++	static const float Q3K[11] = { 1.0f, 1.048f, 1.1061f, 1.1757f, 1.2621f, 1.3728f, 1.5371f, 1.7883f, 2.0173f, 2.2049f, 2.3636f };   // the Quest 3's; past r = 1 it stays the same, as in the driver
++	static int q3 = -1; if (q3 < 0) q3 = envi("Q2VR_QUEST3", 0) != 0;
++	const float *LA = q3 ? Q3K : Q2K; if (q3 && rsq > 1.0f) rsq = 1.0f;
+ 	float f = 10.0f * rsq; int k = (int)f; if (k < 0) k = 0; if (k > 10) k = 10; float t = f - (float)k, p0, m0, p1, m1;
+ 	if (k == 0) { p0 = 1.0f; m0 = LA[1] - LA[0]; p1 = LA[1]; m1 = 0.5f * (LA[2] - LA[0]); }
+ 	else if (k < 9) { p0 = LA[k]; m0 = 0.5f * (LA[k + 1] - LA[k - 1]); p1 = LA[k + 1]; m1 = 0.5f * (LA[k + 2] - LA[k]); }
+@@ -701,6 +712,12 @@ static void tw_write(struct swapchain *c, int k, const float rot[2][3][3], uint3
+ 	p.flags[0] = envi("Q2VR_EYESWAP", 0) != 0; p.flags[1] = fmt_is_srgb(c->fmt);
+ 	p.flags[2] = tw_mode() == 1 && !envi("Q2VR_OLDLENS", 0);
+ 	p.canvas[0] = 1832.0f; p.canvas[1] = 1920.0f; p.canvas[2] = TW_RSQ; p.canvas[3] = tw_tmax();
++	if (envi("Q2VR_QUEST3", 0)) {
++		float a = envi("Q2VR_Q3_TILT", 21000) / 1000.0f * 0.01745329252f, a2 = a * a;
++		p.flags[3] = 1; p.canvas[0] = 2064.0f; p.canvas[1] = 2208.0f; p.dim[3] = 0;
++		p.lens[0] = (float)envi("Q2VR_Q3_FOCALPX", 1448); p.lens[1] = (float)envi("Q2VR_Q3_SHIFT", 144); p.lens[2] = (float)envi("Q2VR_Q3_UPPX", 0); p.lens[3] = 0;
++		p.rot[0][3] = 1 - a2 / 2 * (1 - a2 / 12 * (1 - a2 / 30)); p.rot[1][3] = a * (1 - a2 / 6 * (1 - a2 / 20 * (1 - a2 / 42)));
++	}
+ 	memcpy(c->tumap[k], &p, sizeof p);
+ }
+ // ---- desk-368 timewarp step 2: the pose the frame was rendered with, and the newest one ----
+@@ -820,12 +837,52 @@ static void tw_eye_flash(int64_t ofs[2])
+ 	double ru = vt + 1 + 20 - on, r = ru < target ? ru : target, l = ru + 1832.0 < target ? ru + 1832.0 : target;
+ 	double mean = 0.5 * (r + l);
+ 	ofs[0] = (int64_t)((r - mean) * line); ofs[1] = (int64_t)((l - mean) * line);
+-	if (!envi("Q2VR_TWEYE", 1)) ofs[0] = ofs[1] = 0;
+-}
+-static void tw_pose_l(struct swapchain *c, uint32_t i, int kk);
++	if (!envi("Q2VR_TWEYE", 1) || envi("Q2VR_QUEST3", 0)) ofs[0] = ofs[1] = 0;   // the Quest 3's panels flash together
++}
++static int file_int(const char *path, int def);
++// Quest 3: what the wearer added ("Tune the tracking", -40 to 40 ms), as the driver adds it
++static double tw_ahead(void)
++{
++	static uint64_t t; static double v; uint64_t n = now_ns();
++	if (n - t < 500000000ull) return v;
++	t = n; v = 0;
++	int fd = open("/var/lib/q2/lookahead", 0); if (fd < 0) return v;
++	char b[8]; long l = read(fd, b, 7); close(fd);
++	int k = 0, s = 1, x = 0; if (l > 0 && b[0] == '-') { s = -1; k = 1; }
++	for (; k < l && b[k] >= '0' && b[k] <= '9'; k++) x = x * 10 + (b[k] - '0');
++	if (x > 40) x = 40;
++	return v = s * x * 1e-3;
++}
++static void tw_pose_l(struct swapchain *c, uint32_t i, int kk, int again);
+ static qmutex g_twpm;   // present thread and late-warp thread both come here
+-static void tw_pose(struct swapchain *c, uint32_t i, int kk) { pthread_mutex_lock(&g_twpm); tw_pose_l(c, i, kk); pthread_mutex_unlock(&g_twpm); }
+-static void tw_pose_l(struct swapchain *c, uint32_t i, int kk)
++static void tw_pose(struct swapchain *c, uint32_t i, int kk) { pthread_mutex_lock(&g_twpm); tw_pose_l(c, i, kk, 0); pthread_mutex_unlock(&g_twpm); }
++static int tw_q3(void) { static int v = -1; if (v < 0) v = envi("Q2VR_QUEST3", 0) != 0; return v; }
++// Quest 3: the refresh a frame handed over now makes, from what the GPU really took lately (the compositor's own drawing comes first in the
++// same queue) and from the frames before it, which each keep a refresh for themselves
++static uint64_t tw_flip(struct swapchain *c, int kk, uint64_t ready)
++{
++	uint64_t P = g_panel_P, ref = g_flip_ns ? g_flip_ns : g_tick_ns + g_vblead, f = ready > ref ? ref + ((ready - ref + P - 1) / P) * P : ref;
++	for (int j = 0; j < c->kn && j < 4; j++) if (j != kk && (c->kstate[j] == 1 || c->kstate[j] == 2) && c->kflip[j] + P / 2 > f && c->ktsub[j] < c->ktsub[kk]) f = c->kflip[j] + P;
++	return f;
++}
++// The GPU has not finished this frame yet (worker_thread asks every ms): aim it again.  The matrix is read when the shader starts, after the
++// compositor's own work; read too early, it only is the older aim for the same moment.
++static void tw_again(struct swapchain *c, uint32_t i, int kk) { pthread_mutex_lock(&g_twpm); tw_pose_l(c, i, kk, 1); pthread_mutex_unlock(&g_twpm); }
++static void tw_done(struct swapchain *c, int kk)   // the GPU has finished it
++{
++	int64_t g = (int64_t)(now_ns() - c->ktsub[kk]); if (g < 0 || g > 40000000) return;
++	volatile int64_t *v = c->krw[kk] ? &c->kgpu2 : &c->kgpu;   // a missed one's second go has no drawing before it
++	*v = *v ? *v + (g - *v) / 16 : g;
++}
++static void tw_shown(struct swapchain *c, int k, uint64_t ft)   // it is on the panel since ft
++{
++	int64_t P = (int64_t)g_panel_P, e = (int64_t)(ft - c->kflip[k]);
++	if (!c->kflip[k]) return;
++	c->kvn++;
++	if (e > P / 2) { c->kvlate++; if (c->kmargin < 6000000) c->kmargin += 100000; }
++	else { if (e < -P / 2) c->kvsoon++; else c->kvtime++; if (c->kmargin > 500000) c->kmargin -= e < -P / 2 ? 100000 : 10000; }
++}
++static void tw_pose_l(struct swapchain *c, uint32_t i, int kk, int again)
+ {
+ 	static int on = -1, tofs, gpu_ns, scan_ns; static uint64_t n, miss, nopose; static double asum, amax; static uint64_t tlog;
+ 	static double nsum[3]; static uint64_t nn[3];   // the same for the ticks before / after (which tick matches the render)
+@@ -852,15 +909,22 @@ static void tw_pose_l(struct swapchain *c, uint32_t i, int kk)
+ 	uint64_t T = c->acq_tick[i] + (uint64_t)(int64_t)tofs;
+ 	float rot[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } }, rot2[3][3];
+ 	int64_t eofs[2]; tw_eye_flash(eofs);
+-	int has2 = 0;
+-	n++;
+-	if (!tw_slot(T, qo)) miss++;
+-	else if (!tw_newest(o)) nopose++;
++	int has2 = 0, okq = 0;
++	if (!again) { n++; if (kk < 4) c->ktsub[kk] = now_ns(); }
++	if (!tw_slot(T, qo)) { if (again) return; miss++; }
++	else if (!tw_newest(o)) { if (again) return; nopose++; }
+ 	else {
+ 		// the flip this frame gets: the first panel refresh after the warp is done (ticks run g_vblead ahead of refreshes)
+ 		uint64_t P = g_panel_P, ref = g_tick_ns + g_vblead, ready = now_ns() + (uint64_t)gpu_ns;
+ 		uint64_t flip = ready > ref ? ref + ((ready - ref + P - 1) / P) * P : ref;
+-		double tph = (double)(flip + (uint64_t)scan_ns) * 1e-9;
++		if (tw_q3() && kk < 4) {
++			if (!c->kmargin) c->kmargin = 1500000;
++			uint64_t nw = now_ns(), left = (uint64_t)(c->krw[kk] ? (c->kgpu2 ? c->kgpu2 : 2500000) : c->kgpu ? c->kgpu : 7000000), used = nw - c->ktsub[kk];
++			flip = tw_flip(c, kk, nw + (left > used + 500000 ? left - used : 500000) + (uint64_t)c->kmargin);
++			c->kflip[kk] = flip;
++		}
++		okq = 1;
++		double tph = (double)(flip + (uint64_t)scan_ns) * 1e-9 + tw_ahead();
+ 		tw_predict(o, tph + (double)eofs[0] * 1e-9, qn);   // the first-scanned half's flash
+ 		qi[0] = qo[0]; qi[1] = -qo[1]; qi[2] = -qo[2]; qi[3] = -qo[3];
+ 		if (eofs[0] != eofs[1]) {   // desk-385: the other half lights at another time - its own correction
+@@ -881,25 +945,36 @@ static void tw_pose_l(struct swapchain *c, uint32_t i, int kk)
+ 		rot[1][0] = (float)(2 * (x * y + w * z)); rot[1][1] = (float)(1 - 2 * (x * x + z * z)); rot[1][2] = (float)(2 * (y * z - w * x));
+ 		rot[2][0] = (float)(2 * (x * z - w * y)); rot[2][1] = (float)(2 * (y * z + w * x)); rot[2][2] = (float)(1 - 2 * (x * x + y * y));
+ 		double ang = 2 * tw_sqrt(x * x + y * y + z * z) * 57.29578;   // degrees (small angles)
+-		asum += ang; if (ang > amax) amax = ang;
++		if (!again) { asum += ang; if (ang > amax) amax = ang; }
+ 		warp = lens_on && ang * 1000.0 >= (double)snap_mdeg;
+-		if (!warp) nsnap++;
+-		for (int j = 0; j < 3; j++) {   // the angle had we used tick T - 1, T, T + 1
++		if (!warp && !again) nsnap++;
++		for (int j = 0; j < 3 && !again; j++) {   // the angle had we used tick T - 1, T, T + 1
+ 			double qj[4], rj[4];
+ 			if (!tw_slot(T + (uint64_t)(int64_t)(j - 1), qj)) continue;
+ 			qj[1] = -qj[1]; qj[2] = -qj[2]; qj[3] = -qj[3]; q_mul(qj, qn, rj);
+ 			nsum[j] += 2 * tw_sqrt(rj[1] * rj[1] + rj[2] * rj[2] + rj[3] * rj[3]) * 57.29578; nn[j]++;
+ 		}
+ 	}
++	if (again && !okq) return;
+ 	float *u = (float *)c->tumap[kk];   // struct twp: rot[6][4] first, per eye
+ 	// the shader's eye index of the first-scanned (upper) half: 0, or 1 with the eyes swapped
+ 	int up = envi("Q2VR_EYESWAP", 0) != 0 ? 1 : 0;
+ 	for (int e = 0; e < 2; e++) for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++)
+ 		u[(e * 3 + a) * 4 + b] = (has2 && e != up) ? rot2[a][b] : rot[a][b];
+ 	((volatile int32_t *)c->tumap[kk])[34] = warp;   // twp.flags[2] (byte 136): lens round trip + rotation, else exact copy
++	if (again) return;
+ 	uint64_t t = now_ns();
+ 	if (t - tlog > 10000000000ull) {
+ 		uint64_t ok = n - miss - nopose;
++		if (tw_q3()) {   // for the log on the PC (/opt/q3s/room passes it on)
++			char b[360]; static uint64_t f0, l0, s0, v0, r0, t0; uint64_t nl = c->kvlate, ns = c->kvsoon, nv = c->kvn, nf = c->kflips, nr = c->rewarps;
++			int m = snprintf(b, sizeof b, "%llu pictures, %llu aimed again for a missed one, turned %.2f degrees on average, %.1f at most; %llu shown, %llu later and %llu sooner than expected, %llu dropped; GPU done after %.1f ms, %.1f ms spare, SteamVR's own guess %d ms; %llu without a head pose\n",
++				(unsigned long long)n, (unsigned long long)(nr - r0), ok ? asum / (double)ok : 0.0, amax, (unsigned long long)(nf - f0), (unsigned long long)(nl - l0), (unsigned long long)(ns - s0),
++				(unsigned long long)(c->ktrims - t0), (double)c->kgpu / 1e6, (double)c->kmargin / 1e6, envi("Q2VR_PHOTON_MS", 20), (unsigned long long)(miss + nopose));
++			int fd = open("/dev/shm/q3aim", 01 | 0100 | 01000 | Q_O_CLOEXEC, 0644);
++			if (fd >= 0) { if (m > 0) write(fd, b, (size_t)(m < (int)sizeof b ? m : (int)sizeof b - 1)); close(fd); }
++			l0 = nl; s0 = ns; v0 = nv; f0 = nf; r0 = nr; t0 = c->ktrims; (void)v0;
++		}
+ 		static uint64_t rw0, sk0; uint64_t rw = c->rewarps, sk = c->rwskip;
+ 		qlog("timewarp: %llu frames (%llu late re-warps of a missed frame, %llu not done for lack of a spare buffer; %llu exact copies): correction avg %.3f deg, max %.2f deg; %llu without a render pose, %llu without a head pose",
+ 		     (unsigned long long)n, (unsigned long long)(rw - rw0), (unsigned long long)(sk - sk0), (unsigned long long)nsnap, ok ? asum / (double)ok : 0.0, amax,
+@@ -952,6 +1027,7 @@ static void *rewarp_thread(void *arg)
+ 			if (kk >= 0) { c->kstate[kk] = 1; c->state[i] = 2; }
+ 		}
+ 		if (kk >= 0) {   // (still under c->lock: destroy_swapchain cannot tear things down under this submit)
++			if (kk < 4) c->krw[kk] = 1;
+ 			tw_pose(c, (uint32_t)i, kk);
+ 			VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, 0, 0, 0, 0, 1, &c->kcmd[i][kk], 0, 0 };
+ 			struct qlk_e *L = qlk(d->queue, "late warp"); VkResult r = d->QueueSubmit(d->queue, 1, &si, c->fence[i]); qulk(L);
+@@ -1060,7 +1136,8 @@ static void kms_setup(struct dev *d, struct swapchain *c)
  	if (!envi("Q2VR_ZEROCOPY", 1)) return;
  	if (!d->dmabuf || !d->GetMemoryFdPropertiesKHR) { qlog("zero-copy: no dma-buf import in the GPU driver - copy path"); return; }
  	const uint32_t SW = c->ext.width, SH = c->ext.height;   // desk-161: may be smaller than the panel (the display engine scales up)
@@ -1150,7 +1356,7 @@ index cfe83a1..98ab0ff 100644
  	int s = socket(1 /*AF_UNIX*/, 1 /*SOCK_STREAM*/ | 02000000 /*CLOEXEC*/, 0);
  	if (s < 0) return;
  	struct { unsigned short fam; char path[108]; } sa; memset(&sa, 0, sizeof sa); sa.fam = 1;
-@@ -1122,6 +1123,7 @@ static void kms_setup(struct dev *d, struct swapchain *c)
+@@ -1122,6 +1199,7 @@ static void kms_setup(struct dev *d, struct swapchain *c)
  	{ int ef = open("/var/lib/q2/eyeshift", 0); if (ef >= 0) { char eb2[16]; long en = read(ef, eb2, 15); close(ef);
  		if (en > 0) { eb2[en] = 0; int sg = 1, v = 0; char *q = eb2; while (*q == ' ') q++; if (*q == '-') { sg = -1; q++; } else if (*q == '+') q++;
  			while (*q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0'); eshift = sg * v; } } }
@@ -1158,7 +1364,7 @@ index cfe83a1..98ab0ff 100644
  	if (eshift) qlog("zero-copy: eye shift %d px (from /var/lib/q2/eyeshift; changes apply when VR restarts)", eshift);
  	{ int e = (int)((long)eshift * (long)SH / 3664), lim = (int)SH / 8; if (e > lim) e = lim; if (e < -lim) e = -lim;
  	  c->keshift = e;
-@@ -1173,7 +1175,7 @@ static void kms_setup(struct dev *d, struct swapchain *c)
+@@ -1173,7 +1251,7 @@ static void kms_setup(struct dev *d, struct swapchain *c)
  	c->kn = nb;
  	pthread_create(&c->kreader, 0, kms_reader, c);
  	qlog("zero-copy: ON - %ux%u frames are copied on the GPU into %d display scanout buffers and page-flipped by q2kmsd (no CPU copy, no q2blit)%s",
@@ -1167,6 +1373,85 @@ index cfe83a1..98ab0ff 100644
  }
  
  // desk-374: direct scanout.  The compositor draws straight into q2kmsd's scanout buffers: the swapchain images become
+@@ -1775,6 +1853,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL q_QueuePresentKHR(VkQueue q, const VkPrese
+ 				if (kk >= 0) c->kstate[kk] = 1; else c->knofree++;
+ 				pthread_mutex_unlock(&c->lock);
+ 			}
++			if (kk >= 0 && kk < 4) c->krw[kk] = 0;
+ 			if (kk >= 0 && c->tw) tw_pose(c, i, kk);   // desk-368: this frame's correction rotation, as late as we can
+ 			if (kk >= 0) c->ktns[kk] = c->acq_tns[i];
+ 			VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, 0, nw, pi->pWaitSemaphores, st, 1,
+diff --git a/image/src/layer/q2warp.comp b/image/src/layer/q2warp.comp
+index 0c30d00..59da288 100644
+--- a/image/src/layer/q2warp.comp
++++ b/image/src/layer/q2warp.comp
+@@ -15,7 +15,7 @@ layout(set = 0, binding = 2, std140) uniform P {
+ 	vec4 rot[6];     // per eye: 3 rows of the rotation (xyz), eye 0 = left
+ 	ivec4 dim;       // buffer width, height, pitch in 32-bit words, eye shift in rows
+ 	vec4 lens;       // panel pixel pitch (m), metres per tangent, lens offset toward the nose (m), lens offset up (m)
+-	ivec4 flags;     // x: left eye on the lower half, y: source is sRGB, z: warp on (0 = plain copy)
++	ivec4 flags;     // x: left eye on the lower half, y: source is sRGB, z: warp on (0 = plain copy), w: Quest 3 (below)
+ 	vec4 canvas;     // eye canvas width (panel rows per eye), height (panel columns), r^2 range of lut 0, r range of lut 1
+ } p;
+ // The lens curve, tabulated by the layer from the same formula (tw_lut): [0, 1024) scale s(r^2) for r^2 in
+@@ -35,6 +35,46 @@ vec3 srgb_encode(vec3 c)
+ 	return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+ }
+ 
++// Quest 3: the eyes side by side (the left one on the right half), the picture turned by 180 degrees, each panel tilted.  The formula of
++// driver_q2hmd.cpp quest3_distort.  lens: pixels per tangent at the middle, lens offset (px), upward shift (px); rot[0].w and rot[1].w: cosine and
++// sine of the tilt; canvas.xy: one panel in pixels.
++// Where one pixel's colour comes from: xy in the source, z < 0 = nothing there.  Asked for two pixels of every four, the others lie between.
++vec3 from3(ivec2 g)
++{
++	int W2 = p.dim.x / 2;
++	bool second = g.x >= W2;
++	int eye = second != (p.flags.x != 0) ? 0 : 1;
++	float x0 = second ? float(W2) : 0.0, W = float(p.dim.x), H = float(p.dim.y);
++	vec2 uv = (vec2(g) + 0.5) / vec2(W, H);
++	if (p.flags.z != 0) {
++		float shift = eye == 0 ? p.lens.y : -p.lens.y, co = p.rot[0].w, si = eye == 0 ? p.rot[1].w : -p.rot[1].w;
++		float u = (float(g.x) + 0.5 - x0) / float(W2), v = uv.y;
++		vec2 q = vec2(p.canvas.x * (0.5 - u) - shift, p.canvas.y * (0.5 - v) + p.lens.z) / p.lens.x;   // x right, y down
++		q = vec2(q.x * co - q.y * si, q.x * si + q.y * co);
++		vec2 t = q * cr10(dot(q, q));
++		vec3 d = vec3(t.x, -t.y, -1.0);
++		int r0 = eye * 3;
++		vec3 d2 = vec3(dot(p.rot[r0].xyz, d), dot(p.rot[r0 + 1].xyz, d), dot(p.rot[r0 + 2].xyz, d));
++		if (d2.z > -1e-3) return vec3(-1.0);
++		vec2 t2 = vec2(d2.x, -d2.y) / -d2.z;
++		float rt = length(t2), r = lut_at(1024, rt * (1023.0 / p.canvas.w));
++		vec2 q2 = rt > 1e-7 ? t2 * (r / rt) : vec2(0.0);
++		q2 = vec2(q2.x * co + q2.y * si, q2.y * co - q2.x * si) * p.lens.x;
++		float u2 = 0.5 - (q2.x + shift) / p.canvas.x, v2 = 0.5 - (q2.y - p.lens.z) / p.canvas.y;
++		if (u2 < 0.0 || u2 > 1.0 || v2 < 0.0 || v2 > 1.0) return vec3(-1.0);
++		uv = vec2(clamp(x0 + u2 * float(W2), x0 + 0.5, x0 + float(W2) - 0.5) / W, v2);
++	}
++	return vec3(uv, 1.0);
++}
++uint colour3(vec3 f)
++{
++	if (f.z < 0.0) return 0xff000000u;
++	vec4 c = textureLod(src, f.xy, 0.0);
++	vec3 rgb = p.flags.y != 0 ? srgb_encode(c.rgb) : clamp(c.rgb, 0.0, 1.0);
++	uvec3 b = uvec3(rgb * 255.0 + 0.5);
++	return b.b | (b.g << 8) | (b.r << 16) | 0xff000000u;
++}
++
+ uint shade(ivec2 g)
+ {
+ 	int W = p.dim.x, H = p.dim.y, H2 = p.dim.y / 2;
+@@ -77,5 +117,10 @@ void main()
+ {
+ 	ivec2 g = ivec2(gl_GlobalInvocationID.x * 4u, gl_GlobalInvocationID.y);
+ 	if (g.x >= p.dim.x || g.y >= p.dim.y) return;
++	if (p.flags.w != 0) {   // (one panel is a multiple of 4 pixels wide, so the four belong to one eye)
++		vec3 a = from3(g), b = from3(g + ivec2(3, 0));
++		dst.px[(g.y * p.dim.z + g.x) >> 2] = uvec4(colour3(a), colour3(mix(a, b, 1.0 / 3.0)), colour3(mix(a, b, 2.0 / 3.0)), colour3(b));
++		return;
++	}
+ 	dst.px[(g.y * p.dim.z + g.x) >> 2] = uvec4(shade(g), shade(g + ivec2(1, 0)), shade(g + ivec2(2, 0)), shade(g + ivec2(3, 0)));
+ }
 diff --git a/qscreen/qscreen.c b/qscreen/qscreen.c
 index f81fce2..da0d6d9 100644
 --- a/qscreen/qscreen.c
@@ -1467,7 +1752,7 @@ index f81fce2..da0d6d9 100644
  		infd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
  		if (infd < 0) { perror("/dev/kmsg"); return 1; }
 diff --git a/quest3s/hardware.sh b/quest3s/hardware.sh
-index 628410b..c2dd91d 100644
+index 628410b..d217f80 100644
 --- a/quest3s/hardware.sh
 +++ b/quest3s/hardware.sh
 @@ -1,5 +1,53 @@
@@ -1524,13 +1809,16 @@ index 628410b..c2dd91d 100644
  for p in /sys/devices/system/cpu/cpufreq/policy*; do echo schedutil > $p/scaling_governor; done   # it starts at full speed, always
  
  # Wi-Fi and Bluetooth are one chip. It starts with Bluetooth's half powered, and then the router does not confirm any of Wi-Fi's
-@@ -29,7 +77,7 @@ i=0; until nmcli -t -f DEVICE,STATE dev 2>/dev/null | grep -q '^wlan0:connected'
+@@ -29,7 +77,10 @@ i=0; until nmcli -t -f DEVICE,STATE dev 2>/dev/null | grep -q '^wlan0:connected'
  
  # What a PC's USB port gives; the charger starts at 100 mA. The ADSP makes this file, 17 s after the start. A wall charger agrees on more.
  u=/sys/class/power_supply/usb
 -[ "$(cat $u/online)" = 1 ] && [ "$(cat $u/input_current_limit)" -lt 500000 ] && echo 500000 > $u/input_current_limit
 +[ ! -e /opt/q3s/quest3 ] && [ "$(cat $u/online)" = 1 ] && [ "$(cat $u/input_current_limit)" -lt 500000 ] && echo 500000 > $u/input_current_limit
  
++# Quest 3: off unless /var/lib/q3s/bluetooth exists.  The chip stopped answering in the middle of SteamVR, the driver made it write down its
++# memory, and a second later the headset restarted (2026-12-30).
++if [ -e /opt/q3s/quest3 ] && [ ! -e /var/lib/q3s/bluetooth ]; then echo "q3s-hardware: Bluetooth stays off (touch /var/lib/q3s/bluetooth turns it on at the next start)" > /dev/kmsg; exec sleep infinity; fi
  bt 0; sleep 1
  exec /usr/bin/q3sbtattach /dev/ttyHS0 8
 diff --git a/quest3s/init-ramtest b/quest3s/init-ramtest
