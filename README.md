@@ -94,6 +94,12 @@ SteamVR has to guess where your head will be when a picture lights up, and that 
 
 If both screens went dark about half a minute after the start: the display driver sometimes started before the supply of the panels was there and went on without it, and the kernel then switched that supply off as unused. The display driver now waits for it. The log says `the panels' supply: enabled, used by 1`.
 
+### Games
+
+**Send a game report** in the PC window saves what Steam, SteamVR, Proton and the game said last, the programs that crashed and how much memory was left, in the newest folder in `logs` on the PC. Press it within a few minutes after a game did not start. Proton's own log is on for now, which costs a little speed: `rm /var/lib/q3s/gamelog` turns it off.
+
+During large downloads position tracking could stop for one to two minutes, because Meta's sensor program waited for the disk. Its log files now lie in memory, its program files stay in memory, and the threads that read the sensors go first. Not confirmed yet.
+
 ### Bluetooth
 
 **Bluetooth on / off** in the PC window switches it, and SteamOS keeps the choice. It needs the kernel with `patches/quest3-bluetooth.patch`: with an older one it stays off, because a chip that stopped answering made that kernel crash and the headset restart. Now only the chip is started again, up to 5 times, and the log says why.

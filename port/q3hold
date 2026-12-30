@@ -1,0 +1,98 @@
+#!/usr/bin/python3
+import ctypes
+import os
+import sys
+import time
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long)
+libc.mlock.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+READ, SHARED, FAILED = 1, 1, ctypes.c_void_p(-1).value
+FIRST, PRIORITY = "streamloop", 40
+MOST = 400 << 20
+
+
+def say(text):
+    try:
+        with open("/dev/kmsg", "w") as f:
+            f.write(f"q3s-tracking: {text}\n")
+    except OSError:
+        print(text, flush=True)
+
+
+def files(pid, proc="/proc"):
+    found = set()
+    try:
+        with open(f"{proc}/{pid}/maps") as f:
+            for line in f:
+                part = line.split(None, 5)
+                if len(part) == 6 and part[4] != "0" and part[5].startswith("/") and not part[5].startswith(("/dev/", "/memfd:")) and "(deleted)" not in part[5]:
+                    found.add(part[5].rstrip("\n"))
+    except OSError:
+        pass
+    return found
+
+
+class Hold:
+    def __init__(self, proc="/proc"):
+        self.proc, self.seen, self.size, self.threads = proc, set(), 0, set()
+
+    def file(self, pid, name):
+        for path in (name, f"{self.proc}/{pid}/root{name}"):
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+                break
+            except OSError:
+                pass
+        else:
+            return
+        try:
+            info = os.fstat(fd)
+            key = info.st_dev, info.st_ino
+            if key in self.seen or not info.st_size or self.size + info.st_size > MOST:
+                return
+            self.seen.add(key)
+            at = libc.mmap(None, info.st_size, READ, SHARED, fd, 0)
+            if at not in (None, FAILED) and libc.mlock(at, info.st_size) == 0:
+                self.size += info.st_size
+        finally:
+            os.close(fd)
+
+    def first(self, pid):
+        try:
+            tasks = os.listdir(f"{self.proc}/{pid}/task")
+        except OSError:
+            return
+        for task in tasks:
+            try:
+                with open(f"{self.proc}/{pid}/task/{task}/comm") as f:
+                    if not f.read().startswith(FIRST) or task in self.threads:
+                        continue
+                if os.sched_getscheduler(int(task)) == os.SCHED_OTHER:
+                    os.sched_setscheduler(int(task), os.SCHED_FIFO, os.sched_param(PRIORITY))
+                self.threads.add(task)
+            except (OSError, ValueError):
+                pass
+
+    def step(self, pids):
+        for pid in pids:
+            for name in sorted(files(pid, self.proc)):
+                self.file(pid, name)
+            self.first(pid)
+
+
+def main():
+    hold, told, pids = Hold(), None, sys.argv[1:]
+    begun = time.monotonic()
+    while any(os.path.isdir(f"/proc/{p}") for p in pids):
+        hold.step(pids)
+        now = hold.size >> 20, len(hold.threads)
+        if now != told and time.monotonic() - begun > 15:
+            told = now
+            say(f"{now[0]} MB of the tracker's files stay in memory, {now[1]} sensor threads go first")
+        time.sleep(5 if time.monotonic() - begun < 60 else 30)
+
+
+if __name__ == "__main__":
+    main()

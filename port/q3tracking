@@ -48,18 +48,22 @@ report() {
 	local d
 	d=$(ls -dt $LOGS/island-* 2>/dev/null | head -n 1)
 	mkdir -p $RUN/report && rm -rf $RUN/report/*
-	[ -z "$d" ] || cp -r "$d" $RUN/report/
+	[ -z "$d" ] || cp -rL "$d" $RUN/report/
 	cp $LOGS/metapose.txt $LOGS/level.txt $RUN/report/ 2>/dev/null
 	dmesg > $RUN/report/kernel.txt
 	cat /proc/interrupts > $RUN/report/interrupts.txt
 	lsmod > $RUN/report/drivers.txt
 	ls -l /dev/video* /dev/media* /dev/cvp* /dev/synx* > $RUN/report/devices.txt 2>&1
 	find $RUN/report -size +12M -exec sh -c 'tail -c 12000000 "$1" > "$1.end"; rm "$1"' _ {} \;
-	python3 - $RUN/report <<'PY'
+	send $RUN/report tracking
+}
+
+send() {
+	python3 - "$1" "$2" <<'PY'
 import io, socket, sys, tarfile
 data = io.BytesIO()
 with tarfile.open(fileobj=data, mode="w:gz") as tar:
-    tar.add(sys.argv[1], "tracking")
+    tar.add(sys.argv[1], sys.argv[2])
 server = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
 server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 server.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"usb0")
@@ -73,8 +77,41 @@ with link:
 PY
 }
 
+game() {
+	local d=$RUN/game home=${Q3_HOME:-/home/steamos} f
+	local steam=$home/.local/share/Steam
+	say "collecting what the last game said"
+	rm -rf $d; mkdir -p $d/steam $d/game $d/system
+	for f in console-linux.txt console_log.txt compat_log.txt gameprocess_log.txt vrserver.txt vrcompositor.txt vrmonitor.txt vrwebhelper.txt $(cd $steam/logs 2>/dev/null && ls -t vrclient_*.txt 2>/dev/null | head -n 12); do
+		[ ! -f $steam/logs/$f ] || tail -c 1500000 $steam/logs/$f > $d/steam/$f
+	done
+	for f in $(ls -t $home/q2proton/steam-*.log 2>/dev/null | head -n 2); do
+		{ head -c 1500000 $f; echo; echo "== end"; tail -c 6000000 $f; } > $d/game/${f##*/}
+	done
+	cp $home/q2proton/launches.txt $LOGS/proton-log.txt $LOGS/proton-fix.txt $d/game/ 2>/dev/null
+	find $steam/steamapps/compatdata -mindepth 9 -maxdepth 11 -name 'Player*.log' -mmin -240 2>/dev/null | head -n 6 | while IFS= read -r f; do
+		tail -c 3000000 "$f" > "$d/game/$(echo "${f##*compatdata/}" | tr -c 'A-Za-z0-9.\n' _ | tail -c 90)"
+	done
+	{ ls $steam/steamapps/common; grep -hE '"(appid|name|buildid|StateFlags)"' $steam/steamapps/appmanifest_*.acf; } > $d/steam/installed.txt 2>/dev/null
+	{ df -h /; free -m; swapon --show; uptime; } > $d/system/memory.txt 2>&1
+	ps -eo pid,ppid,user,stat,pcpu,rss,etimes,args --sort=-rss | cut -c1-300 | head -n 150 > $d/system/programs.txt
+	coredumpctl --no-pager -n 12 list > $d/system/crashes.txt 2>&1
+	for f in wireplumber steamwebhelper; do timeout 20 coredumpctl --no-pager -n 1 info $f; done 2>/dev/null | head -c 200000 >> $d/system/crashes.txt
+	dmesg > $d/system/kernel.txt
+	find $d -type f -exec sed -i -E 's/7656119[0-9]{10}/STEAMID/g; s/\[U:1:[0-9]+\]/[STEAMID]/g' {} +
+	say "sending the game report to the PC"
+	send $d game && say "done"
+	rm -rf $d
+}
+
 works() {
 	grep -aE 'new states/5s|no valid head state' $LOGS/metapose.txt 2>/dev/null | tail -n 1 | grep -q 'new states/5s [1-9]'
+}
+
+memory() {
+	mkdir -p $RUN-log
+	rm -f $LOGS/metapose.txt $RUN-log/metapose.txt
+	ln -s $RUN-log/metapose.txt $LOGS/metapose.txt
 }
 
 live() {
@@ -86,7 +123,7 @@ live() {
 	for i in {1..40}; do grep -qx running /sys/class/remoteproc/remoteproc0/state 2>/dev/null && break; sleep 1; done
 	while :; do
 		began=$SECONDS worked= quiet=0
-		rm -f $LOGS/metapose.txt
+		memory
 		systemctl stop q3s-motion
 		drivers || { systemctl start q3s-motion; return 1; }
 		say "position tracking is starting"
@@ -154,7 +191,8 @@ try() {
 	case $(cat /tmp/q3svr/state 2>/dev/null) in running|starting) say "stop SteamVR first"; return ;; esac
 	systemctl stop q3s-tracking
 	flock -w 5 9 || { say "the test is already running"; return; }
-	rm -f /var/lib/q3s/metatracking $LOGS/metapose.txt
+	rm -f /var/lib/q3s/metatracking
+	memory
 	say "getting Meta's files from the PC"
 	files 30 || return
 	say "loading the camera drivers"
@@ -182,6 +220,7 @@ case ${1:-} in
 	files) files "${2:-30}" ;;
 	test) try ;;
 	live) live ;;
+	game) game ;;
 	start) [ ! -e /var/lib/q3s/metatracking ] || systemctl start q3s-tracking ;;
 	look) look ;;
 	check) check ;;

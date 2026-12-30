@@ -1264,6 +1264,68 @@ def test_headset_waits_for_disk():
             boot.ROOT, boot.send = keep
 
 
+def test_tracker_stays_in_memory():
+    q3hold = program("q3hold")
+    child = subprocess.Popen([sys.executable, "-c", "import threading, time\nt = threading.Thread(target=time.sleep, args=(60,), daemon=True)\nt.start()\nopen(f'/proc/self/task/{t.native_id}/comm', 'w').write('streamloop0')\nprint('ready', flush=True)\ntime.sleep(60)"], stdout=subprocess.PIPE)
+    try:
+        assert child.stdout.readline() == b"ready\n"
+        hold = q3hold.Hold()
+        hold.step([child.pid])
+        seen, size = len(hold.seen), hold.size
+        assert seen > 3
+        if os.geteuid() == 0:
+            assert size > 1 << 20 and len(hold.threads) == 1, (seen, size, hold.threads)
+            assert os.sched_getscheduler(int(next(iter(hold.threads)))) == os.SCHED_FIFO and os.sched_getscheduler(child.pid) == os.SCHED_OTHER
+        hold.step([child.pid, 999999999])
+        assert (len(hold.seen), hold.size) == (seen, size)
+        locked = int(re.search(r"VmLck:\s+(\d+)", Path("/proc/self/status").read_text())[1])
+        assert locked >= size // 1024
+    finally:
+        child.kill()
+        child.wait()
+        q3hold.libc.munlockall()
+    inner = steamos_files()["etc/q3tracker/island-inner.sh"][0].decode()
+    assert "etc/q3tracker/q3hold" in steamos_files() and "q3hold ${PID[@]}" in inner and "--core=1:1" in inner
+    part = inner[inner.index("R=/run/q3s-island;"):inner.index("log() {")]
+    with tempfile.TemporaryDirectory() as room:
+        for a, b in (("/run/q3s", f"{room}/run/q3s"), ("/var/log/q3s", f"{room}/log"), ("/opt/q3s/quest3", f"{room}/quest3")):
+            part = part.replace(a, b)
+        Path(room, "log").mkdir()
+        Path(room, "quest3").touch()
+        os.symlink(f"{room}/gone", f"{room}/log/island-0101-000000")
+        end = inner[inner.index('  [ -z "$SAVED" ] ||'):inner.index("abort() {")]
+        out = subprocess.run(["bash", "-c", part + 'echo hello > $O/run.txt; cat $SAVED/run.txt; readlink $SAVED; finish() {\n' + end + '\nfinish; [ ! -e $O ] && [ ! -L $SAVED ] && cat $SAVED/run.txt'], capture_output=True, text=True, timeout=30)
+        lines = out.stdout.split()
+        assert out.returncode == 0 and lines[0] == lines[2] == "hello" and lines[1].startswith(f"{room}/run/q3s-log/island-") and len(os.listdir(f"{room}/log")) == 1, out
+
+
+def test_game_report():
+    text = (PROJECT / "port" / "q3tracking").read_text()
+    with tempfile.TemporaryDirectory() as room:
+        steam = Path(room, "home/.local/share/Steam")
+        player = steam / "steamapps/compatdata/1533390/pfx/drive_c/users/steamuser/AppData/LocalLow/Some Company/Some Game"
+        for folder in (player, steam / "logs", steam / "steamapps/common/Some Game", Path(room, "home/q2proton"), Path(room, "logs"), Path(room, "run")):
+            folder.mkdir(parents=True)
+        (player / "Player.log").write_text("Initialize engine 76561190000000001 [U:1:1234]\n")
+        (steam / "logs/console-linux.txt").write_text("game started\n")
+        (steam / "logs/vrclient_Some Game.txt").write_text("spaces\n")
+        (steam / "logs/vrclient_game.txt").write_text("vr\n")
+        (steam / "logs/connection_log.txt").write_text("private\n")
+        Path(room, "home/q2proton/steam-1.log").write_text("err:module\n")
+        script = text.replace("/var/log/q3s", f"{room}/logs").replace("/run/q3s", f"{room}/run").replace("/dev/kmsg", "/dev/null")
+        script = script.replace("case ${1:-} in", f"send() {{ cp -r \"$1\" {room}/sent; }}\ncase ${{1:-}} in")
+        Path(room, "tracking").write_text(script)
+        out = subprocess.run(["bash", f"{room}/tracking", "game"], env={**os.environ, "Q3_HOME": f"{room}/home"}, capture_output=True, text=True, timeout=60)
+        sent = {str(p.relative_to(f"{room}/sent")): p.read_text(errors="replace") for p in Path(room, "sent").rglob("*") if p.is_file()}
+        assert out.returncode == 0 and "done" in out.stdout, out
+        log = next(v for k, v in sent.items() if k.endswith("Player.log"))
+        assert log == "Initialize engine STEAMID [STEAMID]\n" and "err:module" in sent["game/steam-1.log"], sent.keys()
+        assert sent["steam/console-linux.txt"] and "steam/vrclient_game.txt" in sent and not any("connection" in k for k in sent)
+        assert "Some Game" in sent["steam/installed.txt"] and {"system/programs.txt", "system/memory.txt"} <= set(sent)
+    assert "PROTON_LOG=+process" in steamos_files()["init.q3s"][0].decode("utf-8", "replace")
+    assert "'game': ['systemd-run'" in steamos_files()["etc/q3s-remote"][0].decode()
+
+
 def test_direct_start():
     with tempfile.TemporaryDirectory() as d:
         assert "q3s_vrauto" not in make_image.COMMAND["steamos"]
