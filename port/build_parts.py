@@ -11,7 +11,8 @@ NEVER = {"ufs_qcom.ko", "ufshcd-crypto-qti.ko", "pdfu_initiator.ko", "sensorlock
 QUEST3_LATE = set("""slimbus.ko bq27xxx_battery.ko bq27xxx_battery_i2c.ko qti_cpufreq_cdev.ko qti_devfreq_cdev.ko qti_qmi_cdev.ko
 qti_userspace_cdev.ko cfg80211.ko pci-msm-drv.ko mhi.ko mhi_dev_dtr.ko mhi_dev_uci.ko qrtr-mhi.ko cnss_utils.ko cnss_plat_ipc_qmi_svc.ko
 cnss_nl.ko cnss_prealloc.ko wlan_firmware_service.ko memory_dump_v2.ko cnss2.ko btpower.ko bt_fm_slim.ko wlan.ko virtual_sensor.ko""".split())
-EXTRA = """pinctrl_lpi_dlkm.ko swr_dlkm.ko swr_ctrl_dlkm.ko wcd_core_dlkm.ko audio_prm_dlkm.ko wcd9xxx_dlkm.ko mbhc_dlkm.ko stub_dlkm.ko
+# ADSP service discovery uses the IPCRTR GLINK channel (qrtr-smd).
+EXTRA = """qrtr-smd.ko pinctrl_lpi_dlkm.ko swr_dlkm.ko swr_ctrl_dlkm.ko wcd_core_dlkm.ko audio_prm_dlkm.ko wcd9xxx_dlkm.ko mbhc_dlkm.ko stub_dlkm.ko
 wcd938x_dlkm.ko swr_dmic_dlkm.ko swr_haptics_dlkm.ko hdmi_dlkm.ko wcd937x_dlkm.ko wcd937x_slave_dlkm.ko wcd938x_slave_dlkm.ko
 wsa883x_dlkm.ko lpass_cdc_dlkm.ko lpass_cdc_rx_macro_dlkm.ko lpass_cdc_tx_macro_dlkm.ko lpass_cdc_va_macro_dlkm.ko
 lpass_cdc_wsa_macro_dlkm.ko lpass_cdc_wsa2_macro_dlkm.ko audpkt_ion_dlkm.ko audio_pkt_dlkm.ko snd-soc-max98388.ko snd-soc-ak4333.ko

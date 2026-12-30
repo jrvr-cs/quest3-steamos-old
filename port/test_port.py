@@ -87,6 +87,8 @@ def test_images():
                 assert listed in drivers, listed
             if kind == "steamos":
                 late = files["lib/modules/modules.load.late"][0].decode().split()
+                extras = files["etc/quest3-extra-modules"][0].decode().split()
+                assert "qrtr-smd.ko" in extras and "qrtr-smd.ko" in late
                 assert late.index("sgm62110-regulator.ko") < late.index("cnss2.ko") < late.index("wlan.ko")
                 assert not [x for x in late if x not in drivers] and not [x for x in late if x.startswith("camera")]
             image.unlink()

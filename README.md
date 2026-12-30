@@ -2,7 +2,7 @@
 
 An experimental port of Valve's Steam Frame SteamOS to the Quest 3 (`eureka`). The kernel and startup system are loaded with `fastboot boot`, and SteamOS's disk stays on the PC and reaches the headset over the USB cable. Nothing is flashed.
 
-> **Status, 2026-12-29: the SteamOS desktop works in the headset.** Steam shows in both the lenses and the PC window, drawn by the headset's GPU, and Wi-Fi connects. The first headset test found that the PC supplied USB power while the battery drained, the audio DSP started without registering a sound card, and the head tracker read no usable IMU samples. A later RAM boot confirmed that Eureka IMU samples now reach the tracker at roughly 800 Hz. The headset also registered its ALSA sound card after the DSP startup and SlimBus fixes. The Qualcomm audio library still fails during service registration on this headset. SteamVR, position tracking, controllers and cameras are not ported.
+> **Status:** SteamOS displays the desktop on the Quest 3 and in the PC window. Wi-Fi connects, the head tracker receives roughly 800 IMU samples per second, and the Quest 3 speaker output passed a PipeWire playback test. SteamVR, position tracking, controllers and cameras are not ported.
 
 ## What it does to the headset
 
@@ -46,7 +46,7 @@ The LED in the test: blue means the kernel started, green means USB is up, red m
 | SteamOS desktop and Steam | Start. Steam's sign-in screen appears; nobody has signed in yet |
 | Wi-Fi, Bluetooth | Wi-Fi connects and reaches the internet. Bluetooth starts; nothing paired with it yet |
 | Charging | The audio processor (ADSP) runs the charger. SteamOS requests up to 900 mA on an enumerated USB 3 standard port or 500 mA on USB 2, and leaves negotiated USB-C charging limits alone. A PC port can supply power while the battery still drains. SteamOS logs the USB power source and the fuel gauge status separately |
-| Speakers | The kernel audio fix needs rebuilt `parts`. Once the desktop loads, the speaker path uses Qualcomm’s audio library. On the tested headset it stops at DSP service registration, even with the ALSA card present. Speaker playback is capped at 10% while thermal feedback is unavailable. Headphone socket and microphones: not ported |
+| Speakers | PipeWire uses the Quest 3 speakers by default. A fresh RAM boot registered the audio DSP service and accepted every buffer in a speaker playback test. Playback is capped at 10% while speaker thermal feedback is unavailable. The headphone socket and microphones are not ported |
 | Head rotation | The tracker decodes the Quest 3 SyncBoss driver headers and its 22-byte IMU samples. Calibrate before trying head rotation, see below. No position: leaning does nothing |
 | SteamVR, controllers, cameras | Not ported. SteamVR is switched off |
 
