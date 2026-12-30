@@ -6554,6 +6554,42 @@ def serve(fd, info):
     try: ctypes.CDLL(None).mlockall(7)
     except Exception: pass
     import gc; gc.collect(); gc.freeze()
+    # Quest 3: SteamOS's own start video, from the user's SteamOS disk, before the loading picture (port/q3movie).  Half the panel's size,
+    # the display engine scales it up.  Off: /var/lib/q2/nostartmovie
+    movie = None; movie_fbs = []
+    if quest3 and load and bar and scale_pair and not os.path.exists('/var/lib/q2/nostartmovie'):
+        try:
+            import mmap as mmap_, re, runpy
+            play_ = runpy.run_path('/opt/q3s/movie'); path_ = play_['choose']()
+            if path_:
+                line_ = open('/proc/cmdline').read(); given_ = lambda n_, d_: float((re.findall(r'\b%s=([-0-9.]+)' % n_, line_) or [d_])[-1])
+                mapped_ = []
+                for _ in range(4):
+                    h_, p_, s_, f_ = mkfb(W // 2, H // 2); movie_fbs.append([h_, f_, -1])
+                    at_ = struct.unpack_from('<Q', ioctl(fd, IOWR(0xB3, 16), struct.pack('<IIQ', h_, 0, 0)), 8)[0]
+                    mapped_.append((mmap_.mmap(fd, s_, offset=at_), f_))
+                atomic(fd, pair_req(scale_pair, movie_fbs[0][1], W // 2, H // 2), 0x0100)
+                movie = play_['Movie'](path_, mapped_, p_ // 4, H // 2, given_('quest3_shift', 144), given_('quest3_tilt', 21), 'steamos')
+                P('kmsd: start video %s' % path_)
+            else: P('kmsd: no start video on this disk')
+        except Exception as e:
+            P('kmsd: no start video: %s' % e); drop_fbs(movie_fbs); movie_fbs = []; movie = None
+    def movie_end(back):
+        nonlocal movie, movie_fbs
+        m_, movie = movie, None
+        if back:
+            try: atomic(fd, pair_req(split, load[1], W, H), 0)
+            except OSError as e: P('kmsd: after the start video: %s' % e)
+        m_.close(); drop_fbs(movie_fbs); movie_fbs = []
+        P('kmsd: start video ended after %d pictures' % m_.count); save()
+    def movie_step():
+        if blanked: return movie_end(False)
+        r_ = movie.step(time.monotonic())
+        if movie.over: return movie_end(True)
+        if r_:
+            try: atomic(fd, pair_req(scale_pair, r_[0], W // 2, H // 2), 0)
+            except OSError as e: P('kmsd: start video: %s' % e); return movie_end(True)
+            movie.release(r_[1])
     def vr_commit(k, flags):
         if vr['first']:
             req = pair_req(vr['pair'], vr['fbs'][k], vr['w'], vr['h'])
@@ -6598,6 +6634,7 @@ def serve(fd, info):
             try: atomic(fd, pair_req(split, fb, W, H), 0)
             except OSError as e: P('kmsd: the loading picture stays: %s' % e); load_until = time.monotonic() + 5; return
         subprocess.run(['pkill', '-9', '-x', 'q2logo'], capture_output=True)
+        if movie: movie_end(False)
         if bar: bar.end(not show)
         drop_fbs([load]); load = None
         if quest3: open('/run/q2loaded', 'w').close()
@@ -6701,7 +6738,8 @@ def serve(fd, info):
             if load and vr and vr['kind'] == 'vr' and onscreen is not None: load_end(False)
             elif load and (blanked or time.monotonic() > load_until or os.path.exists('/run/q2loaded')): load_end(True)
             if load and bar: bar.step()
-            rd, _, _ = select.select(rl, [], [], 0.05 if hz_req else 0.2 if load else 5.0)
+            if load and movie: movie_step()
+            rd, _, _ = select.select(rl, [], [], 0.004 if movie else 0.05 if hz_req else 0.2 if load else 5.0)
             if csrv in rd:
                 c, _ = csrv.accept(); c.settimeout(1.0)
                 try:

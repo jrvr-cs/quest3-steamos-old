@@ -99,6 +99,8 @@ If both screens went dark about half a minute after the start: the display drive
 
 **Send a game report** in the PC window saves what Steam, SteamVR, Proton and the game said last, the programs that crashed and how much memory was left, in the newest folder in `logs` on the PC. Press it within a few minutes after a game did not start. For Proton's own log, which costs speed: `touch /var/lib/q3s/gamelog` and start SteamOS again.
 
+**Start video:** the headset plays the start video that belongs to Steam, from your own SteamOS disk (`port/q3movie`); none is in this repository. It prefers the Steam Frame's, then the general ones, and a video of your own goes first: put it as `deck_startup.webm` into Steam's `config/uioverrides/movies` folder on SteamOS, like on a Steam Deck. The log lists every start video it finds. Without sound for now.
+
 While a VR game runs, the window of `5-boot-steamos.bat` shows its pictures per second. What helps games on the Quest 3: the threads of Windows games wait for each other in the kernel (`ntsync`) instead of in a separate program; while a game runs, Steam's and SteamVR's web pages keep to two of the six cores and their memory is compressed; and the kernel needs less time for finding free memory. The first run with these: not measured yet.
 
 If a game shows coloured blocks or lines, **Game colours wrong?** switches how its pictures are handed to SteamVR: as the graphics driver does it (normal), or plain. Start the game again after it.

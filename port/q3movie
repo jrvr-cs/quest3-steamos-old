@@ -1,0 +1,181 @@
+#!/usr/bin/python3
+import collections
+import fcntl
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+STEAM = "/home/steamos/.local/share/Steam"
+OWN = STEAM + "/config/uioverrides/movies"
+PLACES = (OWN, STEAM + "/steamui/overrides/movies", STEAM + "/steamui/movies")
+CHOICE, LIST, OFF = "/var/lib/q3s/startmovie", "/var/lib/q3s/startmovies.txt", "/var/lib/q3s/nostartmovie"
+VIDEO = (".webm", ".mp4", ".mkv", ".mov")
+ORDER = ("frame", "deckard", "vr", "steamos", "steam_os", "bigpicture", "startup")
+SEARCH = ("/usr/share", "/usr/lib", "/etc", "/opt/steamvr", STEAM)
+SKIP = {"steamapps", "compatdata", "shadercache", "icons", "locale", "doc", "man", "python3.14", "node_modules", "logs", "fonts", "proc", "sys"}
+LOOKS = re.compile(r"(start.?up|boot.?(anim|video|movie|logo|splash)|splash|intro)[^/]*\.(webm|mp4|mkv|mov|gif|webp|apng|png|bmp|svg)$", re.I)
+EYE_W, EYE_H, WIDE, TALL, SQUARE, RATE, LONGEST = 1032, 1104, 620, 420, 760, 30, 20
+
+
+def rank(path):
+    name = os.path.basename(path).lower()
+    if not name.endswith(VIDEO) or "startup" not in name:
+        return None
+    if path.startswith(OWN):
+        return -1
+    return next(n for n, word in enumerate(ORDER) if word in name)
+
+
+def choose(places=PLACES, choice=CHOICE):
+    try:
+        with open(choice) as f:
+            path = f.read().strip()
+        if os.path.isfile(path):
+            return path
+    except OSError:
+        pass
+    found = []
+    for place in places:
+        try:
+            found += [os.path.join(place, n) for n in os.listdir(place)]
+        except OSError:
+            pass
+    ranked = sorted((rank(p), p) for p in found if rank(p) is not None)
+    return ranked[0][1] if ranked else None
+
+
+def command(path, wide, high, shift, tilt):
+    half, eyes = round(shift / 2), []
+    for name, move, turn in (("l", half, -tilt), ("r", -half, tilt)):
+        x = min(EYE_W - SQUARE, max(0, (EYE_W - SQUARE) // 2 + move))
+        eyes.append(f"[{name}]rotate={turn}*PI/180:c=black:ow={SQUARE}:oh={SQUARE}:bilinear=1,pad={EYE_W}:{EYE_H}:{x}:{(EYE_H - SQUARE) // 2}:black[{name}e]")
+    graph = (f"[0:v]fps={RATE},scale={WIDE}:{TALL}:force_original_aspect_ratio=decrease:force_divisible_by=2,format=gbrp,pad={SQUARE}:{SQUARE}:(ow-iw)/2:(oh-ih)/2:black,split[l][r];"
+             + ";".join(eyes) + f";[le][re]hstack,hflip,vflip,pad={wide}:{high}:0:0:black,format=bgr0[out]")
+    return ["ffmpeg", "-nostdin", "-loglevel", "error", "-threads", "3", "-t", str(LONGEST), "-i", path, "-filter_complex", graph, "-map", "[out]", "-f", "rawvideo", "-"]
+
+
+class Movie:
+    def __init__(self, path, buffers, wide, high, shift, tilt, user=None):
+        self.buffers, self.size = buffers, wide * high * 4
+        extra = {"user": user, "group": user} if user else {}
+        self.process = subprocess.Popen(command(path, wide, high, shift, tilt), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, **extra)
+        try:
+            fcntl.fcntl(self.process.stdout, 1031, 1 << 20)
+        except OSError:
+            pass
+        self.free, self.ready = collections.deque(range(len(buffers))), collections.deque()
+        self.wake, self.ended, self.stopped = threading.Event(), False, False
+        self.shown, self.next, self.count, self.over = None, None, 0, False
+        self.thread = threading.Thread(target=self.fill, daemon=True)
+        self.thread.start()
+
+    def fill(self):
+        try:
+            while not self.stopped:
+                if not self.free:
+                    self.wake.wait(0.5)
+                    self.wake.clear()
+                    continue
+                k = self.free.popleft()
+                with memoryview(self.buffers[k][0]) as whole, whole[:self.size] as view:
+                    at = 0
+                    while at < self.size and not self.stopped:
+                        with view[at:] as rest:
+                            n = self.process.stdout.readinto(rest)
+                        if not n:
+                            return
+                        at += n
+                self.ready.append(k)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.ended = True
+
+    def step(self, now):
+        if self.next is not None and now < self.next:
+            return None
+        if not self.ready:
+            if self.ended:
+                self.over = True
+            return None
+        k = self.ready.popleft()
+        self.next = now + 1 / RATE if self.next is None or now - self.next > 0.2 else self.next + 1 / RATE
+        self.count += 1
+        before, self.shown = self.shown, k
+        return self.buffers[k][1], before
+
+    def release(self, before):
+        if before is not None:
+            self.free.append(before)
+            self.wake.set()
+
+    def close(self):
+        self.stopped = True
+        self.wake.set()
+        self.process.kill()
+        self.process.wait()
+        self.thread.join(2)
+        self.process.stdout.close()
+        for memory, _ in self.buffers:
+            try:
+                memory.close()
+            except (BufferError, AttributeError):
+                pass
+
+
+def say(text):
+    try:
+        with open("/dev/kmsg", "w") as f:
+            f.write(f"q3s-loading: {text}\n"[:900])
+    except OSError:
+        print(text, flush=True)
+
+
+def search(places=SEARCH):
+    found = []
+    for place in places:
+        for folder, inside, names in os.walk(place):
+            inside[:] = [n for n in inside if n not in SKIP]
+            for name in names:
+                path = os.path.join(folder, name)
+                if LOOKS.search(name) and not os.path.islink(path):
+                    found.append(path)
+    return sorted(set(found))
+
+
+def about(path):
+    try:
+        size = os.path.getsize(path) >> 10
+        if not path.lower().endswith(VIDEO):
+            return f"{path} ({size} KB)"
+        text = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height,r_frame_rate:format=duration", "-of", "csv=p=0", path],
+                              capture_output=True, text=True, timeout=20).stdout
+        return f"{path} ({size} KB, {' '.join(text.split())})"
+    except (OSError, subprocess.SubprocessError):
+        return path
+
+
+def find():
+    if not os.path.exists(LIST):
+        os.nice(19)
+        time.sleep(90)
+        found = search()
+        best = sorted((rank(p), p) for p in found if rank(p) is not None and rank(p) < 2)
+        if best and not os.path.exists(CHOICE):
+            with open(CHOICE, "w") as f:
+                f.write(best[0][1] + "\n")
+        with open(LIST + ".new", "w") as f:
+            f.write("".join(about(p) + "\n" for p in found[:60]))
+        os.replace(LIST + ".new", LIST)
+    with open(LIST) as f:
+        lines = f.read().splitlines()
+    say(f"{len(lines)} start pictures and videos on SteamOS's disk; the one for the start: {choose() or 'none'}")
+    for line in lines:
+        say(line)
+
+
+if __name__ == "__main__":
+    sys.exit(find())

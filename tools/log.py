@@ -10,7 +10,7 @@ GROUPS = {
     "steamvr": r"q3s-(vr|vrd|room|pose|gpuwarp|sound)\b",
     "game": r"q3s-(game|memory|power: (GPU|memory))",
     "tracking": r"q3s-(tracking|level|pose|motion)\b",
-    "start": r"q3s(-init|-desk|-kms|-vrd|-steam)?:",
+    "start": r"q3s(-init|-loading|-desk|-kms|-vrd|-steam)?:",
     "errors": r"error|fail|crash|fatal|segfault|undefined|not used|does not|Oops|panic|BUG|oom",
 }
 QUIET = re.compile(r"blu_|backlight_timing|vsync_timing|measured_fps|syncboss|Unknown symbol|_LSM_|q3s-sound: (ACDB|ATS|AGM|gsl|COFI|audio_log|Diag)")

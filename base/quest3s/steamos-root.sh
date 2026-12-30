@@ -190,7 +190,9 @@ if [ -d /android ] || { [ -e /etc/quest3 ] && ! grep -q quest3_basic=1 /proc/cmd
     printf '[Unit]\nDescription=Quest 3: head rotation\n[Service]\nExecStart=/usr/bin/q3sheadtrack\nRestart=on-failure\nRestartSec=20\nStandardOutput=null\n' > $W/q3s-motion.service
     # a loading picture until SteamVR is there; quest3_log=1 (5-boot-steamos.bat --log): the log, then the desktop
     ! grep -qE 'quest3_log=1|q3s_vrauto=0' /proc/cmdline || ( cd /run; : > q3sloaded )
-    cp /etc/q3loading $Q/loading; cp /etc/q3loading.gz $Q/loading.gz; chmod 755 $Q/loading
+    cp /etc/q3loading $Q/loading; cp /etc/q3loading.gz $Q/loading.gz; cp /etc/q3movie $Q/movie; chmod 755 $Q/loading $Q/movie
+    printf '[Unit]\nDescription=Quest 3: which start video this disk has\n[Service]\nType=simple\nIOSchedulingClass=idle\nExecStart=/opt/q3s/movie\n' > $W/q3s-startmovie.service
+    ln -sf ../q3s-startmovie.service $W/multi-user.target.wants/
     printf '[Unit]\nDescription=Quest 3: loading picture\nDefaultDependencies=no\nAfter=local-fs.target\n[Service]\nType=oneshot\nExecStart=/opt/q3s/loading\n' > $W/q3s-loading.service
     ln -sf ../q3s-loading.service $W/sysinit.target.wants/
     # position tracking from the start, the boundary with the switch for the colour cameras, and their picture in SteamVR
