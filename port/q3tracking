@@ -5,6 +5,10 @@ LOGS=/var/log/q3s
 DRIVERS="camcc-anorak videocc-anorak cdsp-loader qsee_ipc_irq_bridge ipclite synx-driver-v2 msm-eva camera"
 say() { echo "q3s-tracking: $*" > /dev/kmsg; echo "$*"; }
 
+programs() {
+	[ ! -d $H/tracker ] || [ ! -f $H/meta/q2/paths ] || { cp -r $H/tracker/. $H/meta/ && chmod -R a+rX $H/meta && chmod 755 $H/meta/q2metapose $H/meta/q2/q2*; }
+}
+
 drivers() {
 	local m missing=
 	for m in $DRIVERS; do
@@ -25,7 +29,7 @@ files() {
 	Q3_KIND=meta Q3_PORT=10815 Q3_WAIT=${1:-30} Q3_READY=$RUN/meta.ready $H/extras
 	[ -f $H/meta/q2/paths ] || { say "the PC has no tracking files: run 2-get-firmware.bat with the headset in Quest OS, then start SteamOS again"; return 1; }
 	mkdir -p $H/meta/{system,system_ext,vendor,odm,product,apex} $H/persist
-	cp -r $H/tracker/. $H/meta/ && chmod -R a+rX $H/meta && chmod 755 $H/meta/q2metapose $H/meta/q2/q2*
+	programs
 }
 
 report() {
@@ -64,7 +68,7 @@ works() {
 try() {
 	exec 9> $RUN/tracking.lock
 	flock -n 9 || { say "the test is already running"; return; }
-	case $(cat /tmp/q2vr/state 2>/dev/null) in running|starting) say "stop SteamVR first"; return ;; esac
+	case $(cat /tmp/q3svr/state 2>/dev/null) in running|starting) say "stop SteamVR first"; return ;; esac
 	rm -f /var/lib/q3s/metatracking $LOGS/metapose.txt
 	say "getting Meta's files from the PC"
 	files 30 || return
@@ -86,7 +90,7 @@ try() {
 }
 
 case ${1:-} in
-	drivers) drivers ;;
+	drivers) programs; drivers ;;
 	rotation) systemctl "${2:-is-active}" q3s-motion ;;
 	files) files "${2:-30}" ;;
 	test) try ;;

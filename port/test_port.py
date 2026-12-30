@@ -619,9 +619,9 @@ def test_vr_start():
             return dict(w.split("=", 1) for w in text.split() if "=" in w)
 
         usual = start(80, "a quest3_shift=144 quest3_tilt=21.0")
-        assert (usual["Q2VR_DISPLAY_W"], usual["Q2VR_DISPLAY_H"], usual["Q2VR_Q3_SHIFT"], usual["Q2VR_Q3_TILT"], usual["Q2VR_Q3_FOCALPX"]) == ("3296", "1764", "144", "21000", "1434"), usual
-        other = start(100, "quest3_shift=10 quest3_tilt=1", "tilt=20.5\ninward=0.003\nk1 = 0.4\n")
-        assert (other["Q2VR_DISPLAY_W"], other["Q2VR_Q3_SHIFT"], other["Q2VR_Q3_TILT"], other["Q2VR_Q3_K1"]) == ("4128", "144", "20500", "400"), other
+        assert (usual["Q2VR_DISPLAY_W"], usual["Q2VR_DISPLAY_H"], usual["Q2VR_Q3_SHIFT"], usual["Q2VR_Q3_TILT"], usual["Q2VR_Q3_FOCALPX"]) == ("3296", "1764", "144", "21000", "1448"), usual
+        other = start(100, "quest3_shift=10 quest3_tilt=1", "tilt=20.5\ninward=0.003\nfocal = 0.03\n")
+        assert (other["Q2VR_DISPLAY_W"], other["Q2VR_Q3_SHIFT"], other["Q2VR_Q3_TILT"], other["Q2VR_Q3_FOCALPX"]) == ("4128", "144", "20500", "1438"), other
 
 
 def test_pointer():

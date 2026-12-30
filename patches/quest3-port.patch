@@ -1,34 +1,40 @@
 diff --git a/image/src/hmd/driver_q2hmd.cpp b/image/src/hmd/driver_q2hmd.cpp
-index 063220d..fa21c93 100644
+index 063220d..7138d5c 100644
 --- a/image/src/hmd/driver_q2hmd.cpp
 +++ b/image/src/hmd/driver_q2hmd.cpp
-@@ -85,6 +85,10 @@ static float crom(float t)
+@@ -85,6 +85,11 @@ static float crom(float t)
  // was 0.9 mm = 1.3 deg off, in opposite directions.  Meta's own numbers, stock firmware 52371960023100150, odm partition:
  // ro.iad.iad_center=0.06340085 with FusedPanelIad::getRenderOffsetFromCenter (libiad-utils.so), and the display's
  // vendor.display.cac_ipd_adjust_0..2 = 82 / 6 / -70 px, the same distances.
 +// ---- Quest 3 (Q2VR_QUEST3=1): two 2064 x 2208 panels side by side in one 4128 x 2208 mode, mounted upside down and tilted by about
-+// 21 degrees toward each other.  Lens numbers as in the desktop's warp (q2gpuwarp, quest3_settings): an estimate, not Meta's own.
++// 21 degrees toward each other.  Lens numbers: Meta's own for the Quest 3 (/system/etc/xrs-hmdconfig.capnp.bin: LensConfig
++// CatmullRom10 with MaxR 1, 0.0301937 m per tangent, 44/55/54/40 degrees up/down/out/in), the same as in the desktop's warp (q2gpuwarp).
 +static int QUEST3 = 0;
-+static float Q3_IN = 144.0f, Q3_COS = 1.0f, Q3_SIN = 0.0f, Q3_K1 = 0.45f, Q3_K2 = 0.5f, Q3_FPX = 0.0299f / 2.085e-05f, Q3_UPPX = 0.0f;
++static float Q3_IN = 144.0f, Q3_COS = 1.0f, Q3_SIN = 0.0f, Q3_FPX = 0.0301937f / 2.085e-05f, Q3_UPPX = 0.0f;
  static int IPDPOS = 2;
  static float T_IN = 1.0f, T_OUT = 1.1504f, T_UP = 1.1106f, T_DN = 1.1918f, LENS_IN = 0.0002f;
  static const float LENS_UP = 0.00125f, PITCH = 0.06018085f / 1832.0f, MPT = 0.0389f;
-@@ -97,6 +101,14 @@ static void set_ipdpos(int p)
+@@ -97,10 +102,18 @@ static void set_ipdpos(int p)
  	float k = envi("Q2VR_FOV", 110) / 100.0f; k = k < 1.0f ? 1.0f : k > 1.3f ? 1.3f : k;
  	T_IN = tin[IPDPOS - 1] * k; T_OUT = tout[IPDPOS - 1] * k; T_UP = 1.1106f * k; T_DN = 1.1918f * k;
  	LENS_IN = (0.06340085f - iad[IPDPOS - 1]) * 0.5f;
 +	QUEST3 = envi("Q2VR_QUEST3", 0);
 +	if (QUEST3) {   // thousandths, whole pixels and thousandths of a degree: envi reads whole numbers only
-+		T_OUT = 1.35f * k; T_IN = 1.0f * k; T_UP = T_DN = 1.12f * k; LENS_IN = 0;
-+		Q3_IN = (float)envi("Q2VR_Q3_SHIFT", 144); Q3_FPX = (float)envi("Q2VR_Q3_FOCALPX", 1434); Q3_UPPX = (float)envi("Q2VR_Q3_UPPX", 0);
-+		Q3_K1 = envi("Q2VR_Q3_K1", 450) / 1000.0f; Q3_K2 = envi("Q2VR_Q3_K2", 500) / 1000.0f;
++		T_OUT = 1.3764f * k; T_IN = 0.8391f * k; T_UP = 0.9657f * k; T_DN = 1.4281f * k; LENS_IN = 0;
++		Q3_IN = (float)envi("Q2VR_Q3_SHIFT", 144); Q3_FPX = (float)envi("Q2VR_Q3_FOCALPX", 1448); Q3_UPPX = (float)envi("Q2VR_Q3_UPPX", 0);
 +		float a = envi("Q2VR_Q3_TILT", 21000) / 1000.0f * 0.01745329252f, a2 = a * a;
 +		Q3_SIN = a * (1 - a2 / 6 * (1 - a2 / 20 * (1 - a2 / 42))); Q3_COS = 1 - a2 / 2 * (1 - a2 / 12 * (1 - a2 / 30));
 +	}
  }
++static const float Q3_K[11] = { 1.0f, 1.048f, 1.1061f, 1.1757f, 1.2621f, 1.3728f, 1.5371f, 1.7883f, 2.0173f, 2.2049f, 2.3636f };
  static float cr10(float rsq)
  {
-@@ -124,6 +136,15 @@ static void meta_distort(int eye, float cx, float cy, float uv[3][2])
+-	const float *K = LA;
++	const float *K = QUEST3 ? Q3_K : LA;
+ 	float f = 10.0f * rsq; int k = (int)f; if (k < 0) k = 0; if (k > 10) k = 10; float t = f - (float)k;
+ 	float p0, m0, p1, m1;
+ 	if (k == 0) { p0 = 1; m0 = K[1] - K[0]; p1 = K[1]; m1 = 0.5f * (K[2] - K[0]); }
+@@ -124,6 +137,15 @@ static void meta_distort(int eye, float cx, float cy, float uv[3][2])
  		uv[c][1] = (T_UP - ty) / (T_UP + T_DN);               // v = 0 at the top of the eye render
  	}
  }
@@ -38,13 +44,13 @@ index 063220d..fa21c93 100644
 +	float x = (2064.0f * (0.5f - u) - (eye == 0 ? Q3_IN : -Q3_IN)) / Q3_FPX, y = (2208.0f * (0.5f - v) + Q3_UPPX) / Q3_FPX;   // the half turn is in the signs
 +	float s = eye == 0 ? Q3_SIN : -Q3_SIN, xt = x * Q3_COS - y * s, yt = x * s + y * Q3_COS;   // x right, y down
 +	float r = xt * xt + yt * yt; if (r > 1.0f) r = 1.0f;
-+	float sc = 1 + r * (Q3_K1 + r * Q3_K2), l = eye == 0 ? -T_OUT : -T_IN, rr = eye == 0 ? T_IN : T_OUT;
++	float sc = cr10(r), l = eye == 0 ? -T_OUT : -T_IN, rr = eye == 0 ? T_IN : T_OUT;
 +	uv[0] = (xt * sc - l) / (rr - l); uv[1] = (yt * sc + T_UP) / (T_UP + T_DN);
 +}
  static int OLDLENS = 0;
  
  // viewport (u across the panel = 0..1920, v down the eye's 1832 panel rows) -> render-target UV of that eye
-@@ -165,6 +186,7 @@ public:
+@@ -165,6 +187,7 @@ public:
  	void GetEyeOutputViewport(EVREye e, uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h) override
  	{   // Quest 2: left eye on the lower panel half (Q2VR_EYESWAP=1, set by q2vrtest).
  		static int sw = envi("Q2VR_EYESWAP", 0);
@@ -52,7 +58,7 @@ index 063220d..fa21c93 100644
  		*x = 0; *y = ((e == Eye_Left) != (sw != 0)) ? 0 : DH / 2; *w = DW; *h = DH / 2; }
  	void GetProjectionRaw(EVREye e, float *l, float *r, float *t, float *b) override
  	{
-@@ -174,6 +196,10 @@ public:
+@@ -174,6 +197,10 @@ public:
  	DistortionCoordinates_t ComputeDistortion(EVREye e, float u, float v) override
  	{
  		DistortionCoordinates_t d;
@@ -63,7 +69,7 @@ index 063220d..fa21c93 100644
  		if (OLDLENS) {
  			float ou, ov; distort(e == Eye_Left ? 0 : 1, u, v, &ou, &ov);
  			d.rfRed[0] = d.rfGreen[0] = d.rfBlue[0] = ou; d.rfRed[1] = d.rfGreen[1] = d.rfBlue[1] = ov; return d;
-@@ -1481,7 +1507,7 @@ public:
+@@ -1481,7 +1508,7 @@ public:
  		setVal<float>(c, Prop_DisplayFrequency_Float, (float)envi("Q2VR_HZ", 72), k_unFloatPropertyTag);
  		// eye separation from the IPD slider position (Meta: 1 = 58 mm, 2 = 63 mm, 3 = 68 mm)
  		cont = c;
@@ -72,17 +78,17 @@ index 063220d..fa21c93 100644
  		if (mm) ipd = mm / 1000.0f;
  		setVal<float>(c, Prop_UserIpdMeters_Float, ipd, k_unFloatPropertyTag); ipd_mm = (int)(ipd * 1000 + 0.5f);
  		Log("q2hmd: eyes: IPD %d mm (slider position %d), left eye on the %s half of the panel\n", ipd_mm, IPDPOS, envi("Q2VR_EYESWAP", 0) ? "lower" : "upper");
-@@ -1628,7 +1654,7 @@ public:
+@@ -1628,7 +1655,7 @@ public:
  			if (n) Log("q2hmd: lens centre adjusted %+.1f mm toward the nose\n", sg * n * 0.1f);
  		}
  		Log("q2hmd: lens model %s, IPD slider position %d: FOV inner %.3f outer %.3f up %.3f down %.3f (tan), lens %.1f mm in\n",
 -		    OLDLENS ? "old" : "Meta Quest 2", IPDPOS, T_IN, T_OUT, T_UP, T_DN, LENS_IN * 1000);
-+		    QUEST3 ? "Quest 3 (estimate)" : OLDLENS ? "old" : "Meta Quest 2", IPDPOS, T_IN, T_OUT, T_UP, T_DN, LENS_IN * 1000);
++		    QUEST3 ? "Meta Quest 3" : OLDLENS ? "old" : "Meta Quest 2", IPDPOS, T_IN, T_OUT, T_UP, T_DN, LENS_IN * 1000);
  		Log("q2hmd: Init (host %p props %p)\n", (void *)g_host, (void *)g_props);
  		hmd = new Q2Hmd();
  		bool ok = g_host->TrackedDeviceAdded("Q2HMD-0001", TrackedDeviceClass_HMD, hmd);
 diff --git a/image/src/init/init b/image/src/init/init
-index c408488..0698846 100644
+index c408488..bba23ab 100644
 --- a/image/src/init/init
 +++ b/image/src/init/init
 @@ -1433,7 +1433,7 @@ fi
@@ -118,7 +124,7 @@ index c408488..0698846 100644
 +QUEST3 = os.path.exists('/opt/q3s/quest3')
 +if QUEST3: PW, PH, PPITCH, EW, EH = 4128, 2208, 16512, 2064, 2208
 +def quest3_settings():
-+    v = {'predict': 0.020, 'track': 1.0, 'pitch': 2.085e-05, 'focal': 0.0299, 'k1': 0.45, 'k2': 0.5, 'up': 0.0, 'inward': None, 'tilt': None, 'flip': 1.0}
++    v = {'predict': 0.020, 'track': 1.0, 'pitch': 2.085e-05, 'focal': 0.0301937, 'up': 0.0, 'inward': None, 'tilt': None, 'flip': 1.0}
 +    try:
 +        for line in open('/var/lib/q2/quest3-lens'):
 +            name, _, value = line.partition('=')
@@ -140,7 +146,7 @@ index c408488..0698846 100644
  glGenFramebuffers = fn('glGenFramebuffers', None, i, C.POINTER(u))
  glBindFramebuffer = fn('glBindFramebuffer', None, u, u)
  glFramebufferTexture2D = fn('glFramebufferTexture2D', None, u, u, u, u, i)
-@@ -2581,6 +2595,65 @@ vec3 srcmap(float cx, float cy, float eye) {
+@@ -2581,6 +2595,74 @@ vec3 srcmap(float cx, float cy, float eye) {
    return vec3(sx, sy, 1.0);
  }
  '''
@@ -152,12 +158,21 @@ index c408488..0698846 100644
 +uniform float hh, aspect;
 +uniform mat3 head;
 +const float EW = 2064.0, EH = 2208.0;
++float K(float n) {
++  if (n < 5.5) return n < 0.5 ? 1.0 : n < 1.5 ? 1.048 : n < 2.5 ? 1.1061 : n < 3.5 ? 1.1757 : n < 4.5 ? 1.2621 : 1.3728;
++  return n < 6.5 ? 1.5371 : n < 7.5 ? 1.7883 : n < 8.5 ? 2.0173 : n < 9.5 ? 2.2049 : 2.3636;
++}
++float lens(float rsq) {
++  float f = 10.0 * rsq, k = min(floor(f), 9.0), t = f - k, o = 1.0 - t, a = K(k), b = K(k + 1.0);
++  float m0 = k < 0.5 ? b - a : 0.5 * (b - K(k - 1.0)), m1 = k > 8.5 ? b - a : 0.5 * (K(k + 2.0) - a);
++  return (a * (1.0 + 2.0 * t) + m0 * t) * o * o + (b * (1.0 + 2.0 * o) - m1 * o) * t * t;
++}
 +vec3 srcmap(float cx, float cy, float eye) {
 +  float x = ((cx + 0.5 - EW * 0.5) * %.9f - (eye < 0.5 ? %.9f : -%.9f)) / %.9f;
 +  float y = ((cy + 0.5 - EH * 0.5) * %.9f + %.9f) / %.9f;
 +  float tl = eye < 0.5 ? %.9f : %.9f, ct = cos(tl), st = sin(tl), xt = x * ct - y * st;
 +  y = x * st + y * ct; x = xt;
-+  float rsq = x * x + y * y, sc = 1.0 + rsq * (%.6f + rsq * %.6f);
++  float rsq = x * x + y * y, sc = lens(rsq);
 +  vec3 d = head * vec3(x * sc, -y * sc, -1.0);
 +  if (rsq >= 1.0 || d.z > -0.05) return vec3(0.0);
 +  float sx = (-d.x / d.z / hh * 0.5 + 0.5) * srcsz.x;
@@ -165,7 +180,7 @@ index c408488..0698846 100644
 +  if (sx < 0.0 || sy < 0.0 || sx >= srcsz.x || sy >= srcsz.y) return vec3(0.0);
 +  return vec3(sx, sy, 1.0);
 +}
-+''' % (Q3L['pitch'], Q3L['inward'], Q3L['inward'], Q3L['focal'], Q3L['pitch'], Q3L['up'], Q3L['focal'], math.radians(Q3L['tilt']), -math.radians(Q3L['tilt']), Q3L['k1'], Q3L['k2'])
++''' % (Q3L['pitch'], Q3L['inward'], Q3L['inward'], Q3L['focal'], Q3L['pitch'], Q3L['up'], Q3L['focal'], math.radians(Q3L['tilt']), -math.radians(Q3L['tilt']))
 +class Head:
 +    """Where the head looks, from q2headtrack: a 3x3 matrix for the shader, column after column; STILL without tracking."""
 +    STILL = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
@@ -206,7 +221,7 @@ index c408488..0698846 100644
  LENSES = [63.0]   # mm apart
  def lens_distance(raw, points):
      """mm between the lenses of a Quest 3S, as Meta's libiad-utils.so has it: a straight line through three slider positions
-@@ -2607,7 +2680,7 @@ def slider():
+@@ -2607,7 +2689,7 @@ def slider():
              time.sleep(1)
      except (OSError, IndexError, ValueError, ZeroDivisionError) as e:
          log('lens slider not used, picture for %.1f mm: %r' % (LENSES[0], e))
@@ -215,7 +230,7 @@ index c408488..0698846 100644
      threading.Thread(target=slider, daemon=True).start()
  WARP = COMMON + '''
  uniform sampler2D src;
-@@ -2636,6 +2709,10 @@ void main() {   /* per panel row: bounding box of the source pixels it uses */
+@@ -2636,6 +2718,10 @@ void main() {   /* per panel row: bounding box of the source pixels it uses */
  }
  '''
  VERT = '#version 120\nvoid main() { gl_Position = gl_Vertex; }\n'
@@ -226,7 +241,7 @@ index c408488..0698846 100644
  
  if os.path.isdir('/opt/q3s'):   # the pointer, on pictures that do not come from Xvfb (which draws its own)
      WARP = WARP.replace('uniform float swaprb;', 'uniform float swaprb;\nuniform sampler2D cur;\nuniform vec4 curbox;').replace('  if (swaprb', '''  vec2 k = (m.xy + 0.5 - curbox.xy) / max(curbox.zw, 1.0);
-@@ -2659,6 +2736,7 @@ def program(fs):
+@@ -2659,6 +2745,7 @@ def program(fs):
          b = C.create_string_buffer(4096); glGetProgramInfoLog(p, 4096, None, b)
          die('program link: ' + b.value.decode(errors='replace')[:600])
      glUseProgram(p)
@@ -234,7 +249,7 @@ index c408488..0698846 100644
      for n, v in (('srcsz', (CW, CH)), ('dctr', DCTR), ('tmax', TMAX), ('hh', MON), ('aspect', CW / CH), ('lensin', (63.40085 - LENSES[0]) / 2000)):
          l = glGetUniformLocation(p, n.encode())
          if l >= 0:
-@@ -2671,26 +2749,31 @@ def draw():
+@@ -2671,26 +2758,31 @@ def draw():
      glDrawArrays(5, 0, 4)
  
  # 1) per-row source bounds (once)
@@ -281,7 +296,7 @@ index c408488..0698846 100644
  glUniform3f(glGetUniformLocation(pw, b'bg'), ((BG >> 16) & 255) / 255.0, ((BG >> 8) & 255) / 255.0, (BG & 255) / 255.0)
  glUniform1f(glGetUniformLocation(pw, b'swaprb'), 1.0 if SWAP else 0.0)
  ts = tex(CW, CH, 0x8058, 0x80E1, 0x1401, 0x2601)
-@@ -2744,6 +2827,8 @@ def kms_frame():
+@@ -2744,6 +2836,8 @@ def kms_frame():
                  if KST[j_] == 2: KST[j_] = 0     # lost answer: reuse
              break
      k_ = KST.index(0) if 0 in KST else 0
@@ -290,7 +305,7 @@ index c408488..0698846 100644
      glBindFramebuffer(FB, KFB[k_]); glDisable(0x0C11); draw(); glEnable(0x0C11); glFinish()
      KST[k_] = 2; KLAST = k_
      try: KSOCK.sendall(b'F %d\n' % k_)
-@@ -2787,8 +2872,11 @@ for attempt in range(3):
+@@ -2787,8 +2881,11 @@ for attempt in range(3):
      if e:
          die('GL error 0x%x in the first frame' % e)
      tfull = time.time() - t0
@@ -304,7 +319,7 @@ index c408488..0698846 100644
      srcpx, diff = min(((v, max(abs(((cvt(v) >> s) & 255) - ((centre >> s) & 255)) for s in (0, 8, 16))) for v in srcs), key=lambda x: x[1])
      log('self-test %d: first full frame %.0f ms, border %s, centre %08x vs source %08x' %
          (attempt + 1, tfull * 1000, 'ok' if not bad else 'WRONG %s' % bad, centre, cvt(srcpx)))
-@@ -3052,7 +3140,12 @@ while True:
+@@ -3052,7 +3149,12 @@ while True:
          cur_last = cp; ncur += 1
      now = time.time()
      x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, CW), min(y1, CH)
@@ -318,7 +333,7 @@ index c408488..0698846 100644
          t0 = now
          upload(x0, y0, x1, y1)
          if EGLMODE:
-@@ -3060,7 +3153,10 @@ while True:
+@@ -3060,7 +3162,10 @@ while True:
                  detach(); continue
              nfr += 1; tsum += time.time() - t0; tlast = time.time(); rows += PH
              dt = time.time() - t0; tmax = max(tmax, dt)
@@ -330,7 +345,7 @@ index c408488..0698846 100644
              continue
          rg = []
          for e0, e1 in ((0, EW), (EW, PH)):     # each eye separately (a change touches rows in both)
-@@ -3085,7 +3181,7 @@ while True:
+@@ -3085,7 +3190,7 @@ while True:
          if EGLMODE: kms_poll(0.0)
          if burst and now - tlast > 0.3:  # activity ended: post the touched rows once more (no GPU work)
              post(burst); burst = None
@@ -339,7 +354,7 @@ index c408488..0698846 100644
      if now - tlog > 30:
          if nfr:
              log('%d frames in %.0f s, %.1f ms each (upload+render+readback), slowest %.0f ms, %d panel rows/frame, %d cursor moves' %
-@@ -3123,6 +3219,26 @@ echo $$ > /run/q2display.pid
+@@ -3123,6 +3228,26 @@ echo $$ > /run/q2display.pid
  grep -q q2_gpuwarp=0 /proc/cmdline && M=cpu
  BA=$(cat /tmp/q2blitargs 2>/dev/null)
  XWD=/tmp/q2fb/Xvfb_screen0
@@ -366,7 +381,7 @@ index c408488..0698846 100644
  cpu_blit() {
    pkill -x q2blit 2>/dev/null; sleep 0.3
    /usr/bin/q2blit $BA $XWD >>/tmp/q2-blit.log 2>&1 &
-@@ -3599,11 +3715,16 @@ if [ -f $Q2GPUICD ] && { [ -e /tmp/q2vrgpu-on ] || [ "$(cat /var/lib/q2/vrgpu 2>
+@@ -3599,11 +3724,16 @@ if [ -f $Q2GPUICD ] && { [ -e /tmp/q2vrgpu-on ] || [ "$(cat /var/lib/q2/vrgpu 2>
  # Never spawn a second reader here; it would steal the exclusive stream.
  if systemctl is-active --quiet q2-headtrack.service; then
    L "head tracking already owned by q2-headtrack.service"
@@ -383,7 +398,7 @@ index c408488..0698846 100644
  else
    L "WARNING: q2-headtrack.service is not active; refusing to spawn a second reader"
  fi
-@@ -3789,7 +3910,7 @@ L "starting vrserver for ${T}s (driver $D, ICD $ICD)"
+@@ -3789,7 +3919,7 @@ L "starting vrserver for ${T}s (driver $D, ICD $ICD)"
  # Quest 2 and Quest 3S (/opt/q3s): after rotation, panel rows 0..1831 are the physical right eye.
  LEFT_LOWER=0
  rm -f /run/q2-left-lower
@@ -392,7 +407,7 @@ index c408488..0698846 100644
     { grep -Eq '(^|[[:space:]])androidboot\.hardware=hollywood([[:space:]]|$)' /proc/cmdline &&
       tr -d '\000' < /proc/device-tree/model | grep -Eq '^Hollywood( \([^)]+\))?$'; }; then
    LEFT_LOWER=1
-@@ -3811,7 +3932,19 @@ if [ "$PANELHZ" -le 72 ] && [ -s /run/q2kms.scale ] && [ "$LEFT_LOWER" = 1 ]; th
+@@ -3811,7 +3941,19 @@ if [ "$PANELHZ" -le 72 ] && [ -s /run/q2kms.scale ] && [ "$LEFT_LOWER" = 1 ]; th
  fi
  PSCALE=$(cat /var/lib/q2/panelscale 2>/dev/null | tr -cd 0-9); PSCALE=${PSCALE:-$PDEFAULT}
  DISPENV=""
@@ -402,10 +417,10 @@ index c408488..0698846 100644
 +  PW=$(( 4128 * PSCALE / 100 / 32 * 32 )); PH=$(( 2208 * PSCALE / 100 / 4 * 4 ))
 +  num() { awk -v n="$1" -v d="$2" -v k="$3" -F= '{ gsub(/[ \t\r]/, "") } $1 == n && $2 ~ /^-?[0-9.]+$/ { d = $2 } END { printf "%.0f", d * k }' /var/lib/q2/quest3-lens 2>/dev/null || awk -v d="$2" -v k="$3" 'BEGIN { printf "%.0f", d * k }'; }
 +  boot() { tr ' ' '\n' < /proc/cmdline | sed -n "s/^$1=\(-\{0,1\}[0-9.]*\)$/\1/p" | tail -n 1 | grep . || echo $2; }
-+  FOC=$(num focal 0.0299 1000000); PIT=$(num pitch 2.085e-05 1000000000)
++  FOC=$(num focal 0.0301937 1000000); PIT=$(num pitch 2.085e-05 1000000000)
 +  DISPENV="export Q2VR_DISPLAY_W=$PW Q2VR_DISPLAY_H=$PH Q2VR_QUEST3=1 Q2VR_RT=$(cat /var/lib/q2/vrwidth 2>/dev/null | tr -cd 0-9 | grep . || echo 1760) Q2VR_Q3_FOCALPX=$(( FOC * 1000 / PIT ))"
 +  DISPENV="$DISPENV Q2VR_Q3_SHIFT=$(num inward "$(awk -v s="$(boot quest3_shift 144)" -v p=$PIT 'BEGIN { printf "%.9f", s * p / 1e9 }')" "$(awk -v p=$PIT 'BEGIN { printf "%.6f", 1e9 / p }')")"
-+  DISPENV="$DISPENV Q2VR_Q3_TILT=$(num tilt "$(boot quest3_tilt 21)" 1000) Q2VR_Q3_K1=$(num k1 0.45 1000) Q2VR_Q3_K2=$(num k2 0.5 1000) Q2VR_Q3_UPPX=$(num up 0 "$(awk -v p=$PIT 'BEGIN { printf "%.6f", 1e9 / p }')")"
++  DISPENV="$DISPENV Q2VR_Q3_TILT=$(num tilt "$(boot quest3_tilt 21)" 1000) Q2VR_Q3_UPPX=$(num up 0 "$(awk -v p=$PIT 'BEGIN { printf "%.6f", 1e9 / p }')")"
 +  IPDT=$(for f in MIN_ADC MIN MAX_ADC MAX; do cat /opt/q3s/persist/IPD_$f; echo; done 2>/dev/null | awk -v r="$IPDRAW" '{ for (i = 1; i <= NF; i++) a[++n] = $i } END { if (n == 4 && r ~ /^-?[0-9]+$/ && a[1] != a[3]) { m = a[2] + (r - a[1]) * (a[4] - a[2]) / (a[3] - a[1]); if (m > 50 && m < 80) printf "%d", m * 10 + 0.5 } }')
 +  [ -z "$IPDT" ] || DISPENV="$DISPENV Q2VR_Q3_IPD=$IPDT"
 +  L "display: compositor output ${PW}x${PH} (${PSCALE}%) for the 4128x2208 panels; ${DISPENV#* }"
@@ -413,7 +428,7 @@ index c408488..0698846 100644
    # desk-374: height a multiple of 4 too - turnip pads a linear image to 4 rows, and the direct scanout (layer) draws
    # into q2kmsd's buffers as linear images: 2930 rows needed 2 rows more than the buffer had (copy path again)
    PW=$(( 1920 * PSCALE / 100 / 4 * 4 )); PH=$(( 3664 * PSCALE / 100 / 4 * 4 ))
-@@ -3867,7 +4000,7 @@ export Q2VR_KMSTRIM=$(cat /var/lib/q2/kmstrim 2>/dev/null | tr -cd 0-9 | grep .
+@@ -3867,7 +4009,7 @@ export Q2VR_KMSTRIM=$(cat /var/lib/q2/kmstrim 2>/dev/null | tr -cd 0-9 | grep .
  # desk-367: late reprojection (timewarp) in the display layer; /var/lib/q2/tw: 0 (default) = the transfer copy (1.45 ms
  # of GPU a frame; it stalled to ~9 fps only under Facet), 2 = plain shader copy (exact pixels, ~2.0 ms), 1 = timewarp
  # (render pose held per tick, re-aimed at the newest pose; resamples the finished picture)
@@ -422,7 +437,7 @@ index c408488..0698846 100644
  # desk-433: size of the rendered view, % of Meta's own (100-130); the extra keeps its black edges out of sight
  export Q2VR_FOV=$(cat /var/lib/q2/fov 2>/dev/null | tr -cd 0-9 | grep . || echo 110)
  ${TUPRIO:+export TU_KGSL_PRIO=$TUPRIO}
-@@ -3963,7 +4096,7 @@ if [ -z "$STOPREQ" ] && [ "$T" -lt 60 ] && grep -a -q "Compositor exited unexpec
+@@ -3963,7 +4105,7 @@ if [ -z "$STOPREQ" ] && [ "$T" -lt 60 ] && grep -a -q "Compositor exited unexpec
    rm -f $S/pid $S/stop; sleep 2
    exec env Q2VR_LEVEL=$NL META=${META:-} "$0" "$ORIGT"
  fi
@@ -431,7 +446,7 @@ index c408488..0698846 100644
  [ "$T" -ge 60 ] && { [ "$LVL" -ge 2 ] && rm -f /var/lib/q2/vrlevel2 || echo $LVL > /var/lib/q2/vrlevel2; }   # this level ran: remember it (level 2 is never kept)
  [ "$PANELHZ" != 90 ] && q2kms hz 90 >/dev/null 2>&1 && L "panel: back to 90 Hz"   # desk-377, desk-382
  rm -f /run/q2vrhz
-@@ -3988,7 +4121,8 @@ import math, os, select, signal, struct, sys, time
+@@ -3988,7 +4130,8 @@ import math, os, select, signal, struct, sys, time
  
  PIDF = '/run/q2headtrack.pid'
  TRIG = '/dev/shm/q2ht-'     # hotkeys run as the desktop user: they drop a trigger file, the root daemon picks it up
@@ -441,7 +456,7 @@ index c408488..0698846 100644
      open(TRIG + sys.argv[1], 'w').close()
      sys.exit(0)
  
-@@ -4008,6 +4142,7 @@ os.ftruncate(fd, 4096); os.fchmod(fd, 0o644)
+@@ -4008,6 +4151,7 @@ os.ftruncate(fd, 4096); os.fchmod(fd, 0o644)
  import mmap
  pm = mmap.mmap(fd, 4096)
  seq = 0
@@ -449,7 +464,7 @@ index c408488..0698846 100644
  def publish(q, w, t):
      global seq
      seq += 1; struct.pack_into('<I', pm, 0, seq)          # odd: writing
-@@ -4023,7 +4158,9 @@ def wr(p, v):
+@@ -4023,7 +4167,9 @@ def wr(p, v):
      except Exception as e:
          log('warn %s: %s' % (p, e))
  wr('/sys/class/firmware/timeout', 1)
@@ -460,7 +475,7 @@ index c408488..0698846 100644
  FAKE = os.environ.get('Q2HT_FAKE')   # test hook: synthetic IMU (up axis -x, yaw 90 deg/s for 1 s after 2 s)
  try:
      if FAKE: raise StopIteration
-@@ -4043,6 +4180,7 @@ if not FAKE:
+@@ -4043,6 +4189,7 @@ if not FAKE:
  # command; it does not acquire image pixels. This process remains the sole
  # SyncBoss owner.
  def _camera_enabled():
@@ -468,7 +483,7 @@ index c408488..0698846 100644
      if 'Q2HT_CAMERA' in os.environ:
          return os.environ.get('Q2HT_CAMERA', '').strip() == '1'
      try:
-@@ -4333,26 +4471,78 @@ def fake_samples():
+@@ -4333,26 +4480,78 @@ def fake_samples():
          else:                                          # worn upright, turns left 90 deg between 3 and 4 s
              yaw = 90.0 if 3.0 <= ts < 4.0 else 0.0
              yield t, (1.0, 0.0, 0.0), (yaw, 0.0, 0.0)   # Quest 2 mounting: IMU +x = up
@@ -559,7 +574,7 @@ index c408488..0698846 100644
              seen[ty] = seen.get(ty, 0) + 1
              if ty in (0x8f, 0x90, 0x93):
                  try: ctl_packet(ty, d)
-@@ -4360,13 +4550,20 @@ def samples():
+@@ -4360,13 +4559,20 @@ def samples():
                      CST['bad'] += 1
                      if CST['bad'] <= 5: log('controller packet error %r: %s' % (e, d.hex()))
                  continue
@@ -587,7 +602,7 @@ index c408488..0698846 100644
              ctl_stats()
  
  # ---- quaternion helpers (w, x, y, z) ----
-@@ -4403,7 +4600,23 @@ def to_head(v, m):
+@@ -4403,7 +4609,23 @@ def to_head(v, m):
  DEFAULT = ((1, 0, 0), (0, 0, 1))
  ORIENTS = [DEFAULT] + [(u, f) for u in AX for f in AX if sum(x*y for x, y in zip(u, f)) == 0 and (u, f) != DEFAULT]
  MAPF = '/var/lib/q2/imu_map2'
@@ -611,7 +626,7 @@ index c408488..0698846 100644
      u, f = ORIENTS[i % len(ORIENTS)]; return (cross(f, u), u, f)
  state = {'k': 0, 'recenter': False, 'remap': False}
  try:
-@@ -4432,7 +4645,7 @@ def _on_term(*a):
+@@ -4432,7 +4654,7 @@ def _on_term(*a):
  
  signal.signal(signal.SIGTERM, _on_term)
  signal.signal(signal.SIGINT, _on_term)
@@ -620,7 +635,7 @@ index c408488..0698846 100644
      try: os.unlink(TRIG + f)
      except Exception: pass
  # look-ahead: the published orientation is predicted this far ahead (gyro rate x time) to hide the display delay;
-@@ -4450,6 +4663,12 @@ def poll_triggers():
+@@ -4450,6 +4672,12 @@ def poll_triggers():
              try:
                  os.makedirs(os.path.dirname(PREDF), exist_ok=True); open(PREDF, 'w').write('%d\n' % state['pred'])
              except Exception: pass
@@ -633,7 +648,7 @@ index c408488..0698846 100644
      if os.path.exists(TRIG + 'recenter'):
          os.unlink(TRIG + 'recenter'); state['recenter'] = True
      if os.path.exists(TRIG + 'next'):
-@@ -4544,7 +4763,7 @@ log('calibrated from %d samples: accel %+.2f %+.2f %+.2f g ; gyro bias %+.2f %+.
+@@ -4544,7 +4772,7 @@ log('calibrated from %d samples: accel %+.2f %+.2f %+.2f g ; gyro bias %+.2f %+.
      % (n, acc_m[0], acc_m[1], acc_m[2], bias[0], bias[1], bias[2], state['k'], axes_str(M),
         '' if level else ' ; headset not upright (lying down?) - will recenter once it is worn'))
  pending_auto = not level; level_t = 0.0
@@ -642,7 +657,7 @@ index c408488..0698846 100644
  
  # initial orientation: tilt from gravity, yaw 0
  def tilt_quat(acc_head):
-@@ -4555,13 +4774,14 @@ def tilt_quat(acc_head):
+@@ -4555,13 +4783,14 @@ def tilt_quat(acc_head):
      return (math.cos(ang / 2), ax[0]*math.sin(ang / 2), ax[1]*math.sin(ang / 2), ax[2]*math.sin(ang / 2))
  q = tilt_quat(to_head(acc_m, M))
  BW = dict(n=0, t=0.0, s=[0.0, 0.0, 0.0], q=[0.0, 0.0, 0.0], moving=False, fixed=cal_ok, far=[], saved=time.time())
@@ -658,7 +673,7 @@ index c408488..0698846 100644
          log('mounting #%d now: head axes %s' % (state['k'], axes_str(M)))
      if state['recenter']:
          state['recenter'] = False
-@@ -4641,6 +4861,9 @@ for t, a, g in gen:
+@@ -4641,6 +4870,9 @@ for t, a, g in gen:
              if ang > 1e-9:
                  sn = math.sin(ang / 2) / (ang / pdt)
                  qp = qnorm(qmul(q, (math.cos(ang / 2), wf[0]*sn, wf[1]*sn, wf[2]*sn)))
@@ -668,7 +683,7 @@ index c408488..0698846 100644
          publish(qp, wf, now); HEAD['q'] = q        # desk-223: SteamVR predicts from this rate: the lightly smoothed one
      if now - tstat > 10:
          tstat = now
-@@ -5422,8 +5645,14 @@ Q2VRDASH_EOF
+@@ -5422,8 +5654,14 @@ Q2VRDASH_EOF
  import fcntl, mmap, os, struct, sys, time
  
  OUT = []
@@ -683,7 +698,7 @@ index c408488..0698846 100644
      if len(OUT) > 4000: OUT[2000:3000] = ['...']   # desk-440: q2kmsd runs for days; keep the start and the newest
  LOGF = {'test': '/var/log/q2/kms-test.txt', 'serve': '/var/log/q2/kmsd.txt'}.get(sys.argv[1] if len(sys.argv) > 1 else '', '/var/log/q2/kms.txt')
  def save(sync=True):   # sync=False: no wait for the flash - from the display loop while VR frames are due
-@@ -5477,7 +5706,9 @@ def getprops(fd, obj, otype):
+@@ -5477,7 +5715,9 @@ def getprops(fd, obj, otype):
          res[name] = (pid, val)
      return res
  
@@ -693,7 +708,7 @@ index c408488..0698846 100644
      # DRM_IOCTL_MODE_ATOMIC 0xBC: flags, count_objs, objs_ptr, count_props_ptr, props_ptr, prop_values_ptr, reserved, user_data
      import ctypes
      objs = list(objprops.keys())
-@@ -5920,7 +6151,10 @@ def serve(fd, info):
+@@ -5920,7 +6160,10 @@ def serve(fd, info):
      def fail(why):
          P('kmsd: NOT taking over: %s' % why); save()
          open('/run/q2kms.failed', 'w').write(why + '\n'); sys.exit(2)
@@ -705,7 +720,7 @@ index c408488..0698846 100644
      crtc = info['crtcs'][0] if info['crtcs'] else 0
      if not con: fail('no connected display (crtc %d)' % crtc)
      q3s = os.path.exists('/etc/q3s')   # another display engine: its registers are not read, the mode is set by us
-@@ -5928,13 +6162,13 @@ def serve(fd, info):
+@@ -5928,13 +6171,13 @@ def serve(fd, info):
      if modeset:
          # kexec: nothing handed the lit panel over (no cont-splash), so the CRTC is off - switch it on ourselves
          # with the panel's own 90 Hz mode (DSI-1 lists 120/90/72/60; never anything else)
@@ -722,7 +737,7 @@ index c408488..0698846 100644
      try:
          en, ht, vt = (1, 432, 4916) if modeset else intf_timing()
      except Exception as e:
-@@ -5981,10 +6215,9 @@ def serve(fd, info):
+@@ -5981,10 +6224,9 @@ def serve(fd, info):
          while not os.path.exists('/run/q2kms.go'):
              if os.path.exists('/run/q2kms.giveup'): fail('the desktop stopped waiting')
              time.sleep(0.05)
@@ -734,7 +749,7 @@ index c408488..0698846 100644
      off = struct.unpack_from('<Q', ioctl(fd, IOWR(0xB3, 16), struct.pack('<IIQ', handle, 0, 0)), 8)[0]
      mm = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=off)
      try:   # start with the desktop frame the GPU warp left, else black
-@@ -6041,6 +6274,7 @@ def serve(fd, info):
+@@ -6041,6 +6283,7 @@ def serve(fd, info):
          blob = struct.unpack_from('<I', ioctl(fd, IOWR(0xBD, 16), struct.pack('<QII', ctypes.addressof(rb), 68, 0)), 12)[0]
          switch_on = {crtc: [(cp['MODE_ID'][0], blob), (cp['ACTIVE'][0], 1)],
                       con['id']: [(getprops(fd, con['id'], 0xc0c0c0c0)['CRTC_ID'][0], crtc)]}
@@ -742,7 +757,7 @@ index c408488..0698846 100644
      else:
          try:
              ioctl(fd, IOWR(0xA2, 104), struct.pack('<QIIIIIII', ctypes.addressof(conarr), 1, crtc, fb, 0, 0, 0, 1) + mraw)
-@@ -6054,22 +6288,25 @@ def serve(fd, info):
+@@ -6054,22 +6297,25 @@ def serve(fd, info):
      if q3s:
          ids = sorted(p['id'] for p in info['planes'] if p['poss'] & (1 << info['crtcs'].index(crtc)) and 'SRC_X' in p['props'])
          pairs = [(a, b) for a in ids for b in ids if a < b][:40]
@@ -777,7 +792,7 @@ index c408488..0698846 100644
      try:
          if q3s: raise OSError('not read on a Quest 3S')
          en, ht, vt = intf_timing()
-@@ -6100,7 +6337,7 @@ def serve(fd, info):
+@@ -6100,7 +6346,7 @@ def serve(fd, info):
      open('/run/q2kms.ready', 'w').write('-K %s\n' % sp)
      P('kmsd: ready - q2blit -K %s draws into the scanout buffer (%s)' % (sp, 'split' if split else 'one plane')); save()
      try:
@@ -786,7 +801,7 @@ index c408488..0698846 100644
      except Exception:
          pass
      # desk-160: zero-copy VR.  The VR display layer (inside vrcompositor) gets VRN extra scanout buffers as dma-bufs,
-@@ -6117,12 +6354,12 @@ def serve(fd, info):
+@@ -6117,12 +6363,12 @@ def serve(fd, info):
      # free for the GPU).  The compositor then draws its final (lens-distorted) image with fewer pixels - that pass was
      # 7 million pixels per frame.  Which planes can scale is tested here (TEST_ONLY commits: nothing is changed).
      def pair_req(pair, fbid, sw, sh):
@@ -803,7 +818,7 @@ index c408488..0698846 100644
              if 'zpos' in pp: d[pid].append((pp['zpos'][0], 0))
          return d
      def off_req(pair, keep=()):
-@@ -6134,19 +6371,20 @@ def serve(fd, info):
+@@ -6134,19 +6380,20 @@ def serve(fd, info):
      scale_pair = None
      if split:
          try:
@@ -829,7 +844,7 @@ index c408488..0698846 100644
              drop_fbs([[th, tfb, -1]])   # was only tested with, never shown (16 MB)
          except OSError as e:
              P('kmsd: scaling test: %s' % e)
-@@ -6215,8 +6453,7 @@ def serve(fd, info):
+@@ -6215,8 +6462,7 @@ def serve(fd, info):
              req = pair_req(vr['pair'], vr['fbs'][k], vr['w'], vr['h'])
              req.update(off_req(split, keep=vr['pair']))
          else:
@@ -839,7 +854,7 @@ index c408488..0698846 100644
          atomic(fd, req, flags)
          vr['first'] = False
      def vr_end(why):
-@@ -6280,7 +6517,7 @@ def serve(fd, info):
+@@ -6280,7 +6526,7 @@ def serve(fd, info):
          if kind == 'desktop' and vcl and vr and vr.get('kind') == 'vr':
              c.sendall(b'BUSY\n'); c.close(); return
          if load and kind == 'vr': load_until = min(load_until, time.monotonic() + 20)   # its first picture ends the loading picture
@@ -848,7 +863,7 @@ index c408488..0698846 100644
              c.sendall(b'NOVR\n'); c.close(); P('kmsd: VR display %dx%d refused' % (w, h)); return
          pair = split if (w, h) == (W, H) else scale_pair
          if not pair:
-@@ -6299,7 +6536,7 @@ def serve(fd, info):
+@@ -6299,7 +6545,7 @@ def serve(fd, info):
          socket.send_fds(c, [('VRBUF %d %d %d %d %d\n' % (VRN, w, h, pitch_, size_)).encode()], [m[2] for m in made])
          vcl = c; vr = dict(pair=pair, w=w, h=h, fbs=fbs_, first=True, kind=kind)
          if kind == 'vr': desk_blit(True)
@@ -857,7 +872,7 @@ index c408488..0698846 100644
      blanked = False   # q2sleep standby: planes disabled, CRTC/mode kept active (no DSI off/on, no timing change)
      def blank_panel():
          nonlocal blanked, pending, queued, onscreen, hz_req
-@@ -7720,7 +7957,7 @@ Q2PK_EOF
+@@ -7720,7 +7966,7 @@ Q2PK_EOF
    # charger driver's estimate) and "bq27z561-0" (the fuel-gauge chip measuring the cell - the accurate one), so UPower
    # and Steam listed two batteries.  UPower alone is kept from reading the charger driver's node; charging is untouched.
    QB=$(readlink -f /sys/class/power_supply/battery 2>/dev/null)
@@ -866,6 +881,20 @@ index c408488..0698846 100644
      mkdir -p $NR/etc/systemd/system/upower.service.d
      printf '[Service]\nInaccessiblePaths=-%s\n' "$QB" > $NR/etc/systemd/system/upower.service.d/q2-onebattery.conf
    fi
+diff --git a/image/src/island/metapose.c b/image/src/island/metapose.c
+index 4e18dfb..3ee88da 100644
+--- a/image/src/island/metapose.c
++++ b/image/src/island/metapose.c
+@@ -569,6 +569,9 @@ __attribute__((used)) int q2main(int argc, char **argv)
+ 			// with the velocity that point really has (v + w x r).
+ 			if (privhead) {
+ 				static double eo[3] = { 0, 0.07, 0 }; static double eo_t = -100;
++				if (eo_t < 0) {   // Quest 3 (Quest OS 53145330037100520): the position already is the point between the eyes, 11 cm above and 5-9 cm in front of where the head turns
++					int q3 = openat("/opt/q3s/quest3", 0, 0); if (q3 >= 0) { cls(q3); eo[1] = 0; }
++				}
+ 				if (tn - eo_t > 5) {
+ 					eo_t = tn;
+ 					int fd = openat("/var/lib/q2/meta_eye_offset", 0, 0);
 diff --git a/image/src/island/shim.c b/image/src/island/shim.c
 index e5b1066..e2c60be 100644
 --- a/image/src/island/shim.c
@@ -1395,7 +1424,7 @@ index 00d996e..7e42799 100644
    echo 1 > /proc/sys/kernel/panic_on_oops
    if [ "$own" = run ]; then
 diff --git a/quest3s/island-inner.sh b/quest3s/island-inner.sh
-index 448c6bf..b56fe4e 100644
+index 448c6bf..d7db288 100644
 --- a/quest3s/island-inner.sh
 +++ b/quest3s/island-inner.sh
 @@ -20,7 +20,8 @@ if [ "${2:-}" != inside ]; then
@@ -1408,6 +1437,24 @@ index 448c6bf..b56fe4e 100644
  declare -A PID; LOGGERS=""
  alive() { [ -n "${PID[$1]:-}" ] && kill -0 ${PID[$1]} 2>/dev/null; }
  
+@@ -65,7 +66,7 @@ results() {
+   grep -hiE "no first frame|incomplete frame|failing camera|Soft restart|No Camera samples|Incompatible number of cameras" $O/sensors.log $O/logcat.log 2>/dev/null |
+     sed -E 's/[0-9]{4,}/#/g' | sort | uniq -c | sort -rn | head -12
+   echo "last counts:"; grep -hE "Total Frame Count|receivedFPS|Stopped\. Stats" $O/sensors.log $O/logcat.log 2>/dev/null | tail -6
+-  echo "tracking:"; grep -hE "Tracking Level|Pose:" $O/60s/tracking*.txt 2>/dev/null | head -8
++  echo "tracking:"; grep -hE "^ *(Time: .*Tracking Level|Pose:)" $O/60s/tracking*.txt 2>/dev/null | head -8
+  } 2>&1 | tee -a $O/run.txt
+ }
+ 
+@@ -76,7 +77,7 @@ snapshot() {   # snapshot <name>
+   tool "$SYSTEM" /system/bin/dumpsys -l > $d/services.txt 2>&1
+   for s in $(grep -i tracking $d/services.txt); do tool "$SYSTEM" /system/bin/dumpsys $s > $d/tracking-${s//\//_}.txt 2>&1; done
+   for s in /proc/${PID[tracking]}/task/*; do echo "$(cat $s/comm) $(cut -d' ' -f3 $s/stat) $(cat $s/wchan)"; done > $d/tracker-threads.txt 2>/dev/null
+-  log "snapshot $1: $(grep -h 'Tracking Level' $d/tracking*.txt | head -2 | tr -s ' ' | tr '\n' '|')"
++  log "snapshot $1: $(grep -hE '^ *Time: .*Tracking Level' $d/tracking*.txt | head -2 | tr -s ' ' | tr '\n' '|')"
+ }
+ 
+ ENVIRONMENT="PATH=/system/bin LD_PRELOAD=/q2/libq2island.so ANDROID_ROOT=/system ANDROID_DATA=/data"
 @@ -149,9 +150,15 @@ for s in 'syncboss packet' syncboss_{input_update_firmware,input_unpair,update_f
    sed -nE '/serialno/d; s/^androidboot\.([^ ]+) = "(.*)"$/ro.boot.\1=\2/p' /proc/bootconfig
    # ocal.rgb=0: the tracker does not switch the colour cameras on every 21 s to check their calibration (suspected of the sudden restarts)

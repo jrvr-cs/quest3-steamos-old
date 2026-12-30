@@ -2,7 +2,7 @@
 
 An experimental port of Valve's Steam Frame SteamOS to the Quest 3 (`eureka`). The kernel and startup system are loaded with `fastboot boot`, and SteamOS's disk stays on the PC and reaches the headset over the USB cable. Nothing is flashed.
 
-> **Status:** SteamOS displays the desktop on the Quest 3 and in the PC window. Wi-Fi connects, the head tracker receives roughly 800 IMU samples per second, and head rotation and sound are confirmed on a headset. SteamVR runs at 90 pictures a second, with head rotation and the controllers' buttons. A test of position tracking is included; it **does not give a position yet**.
+> **Status:** SteamOS displays the desktop on the Quest 3 and in the PC window. Wi-Fi connects, the head tracker receives roughly 800 IMU samples per second, and head rotation and sound are confirmed on a headset. SteamVR runs at 90 pictures a second. Position tracking of the head and both controllers works with Meta's own tracker; how exact it feels is still being worked on.
 
 ## What it does to the headset
 
@@ -41,16 +41,16 @@ The LED in the test: blue means the kernel started, green means USB is up, red m
 | --- | --- |
 | Kernel 5.10.252 and 272 drivers | Built from Meta's Quest 3 source. Starts; 127 drivers load in the test |
 | Display | Ported to the Quest 3's two 2064x2208 panels. Confirmed in the test: both eyes see one level picture with shift 144 and tilt 21.0 (the panels are mounted at an angle). SteamOS's desktop uses the same correction and shows in the lenses |
-| Lens correction | An estimate, not Meta's numbers. Adjustable, see below |
+| Lens correction | Meta's own numbers for the Quest 3, from its `xrs-hmdconfig` file. They reproduce its stated field of view (54 degrees outward, 40 inward) with the panels' tilt of 21 degrees. The desktop and SteamVR use the same |
 | GPU | Works for Steam: Vulkan on Turnip (Adreno 740v3). The lens correction uses it too, about 6.5 ms a frame |
 | SteamOS desktop and Steam | Start. Steam's sign-in screen appears; nobody has signed in yet |
 | Wi-Fi, Bluetooth | Wi-Fi connects and reaches the internet. Bluetooth starts; nothing paired with it yet |
 | Charging | Works, but a PC port often gives less than SteamOS uses (about 9 W), and then the battery drains while plugged in. SteamOS shows "discharging" for that reason. A USB 2 port or cable is limited to 500 mA, USB 3 to 900 mA; a USB-C port with a C-to-C cable can give more. The window of `5-boot-steamos.bat` shows the battery once a minute |
 | Speakers | PipeWire uses the Quest 3 speakers by default. A fresh RAM boot registered the audio DSP service and accepted every buffer in a speaker playback test. Playback is capped at 10% while speaker thermal feedback is unavailable. The headphone socket and microphones are not ported |
 | Head rotation | Works on the desktop and feeds SteamVR. Calibrate it once, see below. No position: leaning does nothing |
-| SteamVR | Runs on the headset at 90 Hz. Starts by hand, with head rotation only. The distance between the eyes follows the lens wheel when SteamVR starts. The lens correction is the desktop's (compared: at most 0.0002 apart in tangent) |
-| Controllers | Buttons work in SteamVR. No positions yet |
-| Position tracking, tracking cameras | A 75 second test that runs Meta's own tracking program, as the 3S port does. In the first try the camera drivers and the tracking processor started, and Meta's sensor program stopped because a setting with the lens sensor's name was cut off. Fixed, not tried again yet |
+| SteamVR | Runs on the headset at 90 Hz. Starts by hand, with position tracking once its test has passed, otherwise with head rotation only. The distance between the eyes follows the lens wheel when SteamVR starts. The lens correction is the desktop's (compared: at most 0.0002 apart in tangent) |
+| Controllers | Buttons work, and both are tracked |
+| Position tracking, tracking cameras | Works in the first test: about 800 head positions a second, 2 ms old, all four tracking cameras deliver. Meta's position is the point between the eyes, unlike on some Quest 2 versions, so nothing is added to it |
 | Colour cameras, depth sensor | Not ported |
 
 SteamOS restarts the headset into Quest OS after 3 hours, when the cable is unplugged, or when the PC stops answering.
@@ -78,9 +78,7 @@ Firmware updates are blocked three times during this: the kernel refuses the com
 Create `/var/lib/q3s/quest3-lens` in SteamOS with any of these lines, then run `q3sdisplay gpu`:
 
 ```
-focal=0.0299
-k1=0.45
-k2=0.5
+focal=0.0301937
 up=0.0
 inward=0.003
 tilt=21
