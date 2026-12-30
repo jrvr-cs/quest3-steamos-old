@@ -54,8 +54,8 @@ The LED in the test: blue means the kernel started, green means USB is up, red m
 | Controllers | Buttons work, and both are tracked |
 | Position tracking, tracking cameras | Works: about 800 head positions a second, 2 ms old, all four tracking cameras deliver. Meta's position is the point between the eyes, unlike on some Quest 2 versions, so nothing is added to it. It starts together with SteamOS and starts again by itself, up to three times, if it stops |
 | Boundary | Written, not tried yet: 2 x 2 m around you, or the edge that you draw. It does not know walls or furniture |
-| Late aiming | Works: the world stays still in quick head turns. Every finished SteamVR picture is turned to the newest head position just before it is shown, and a missed picture is replaced by the last one, turned. In a simulation of quick head turns the average (RMS) error fell from about 2 degrees to 0.2 |
-| Colour cameras | Work: a view of the room in SteamVR, upright, in the right size and with the right colours. The headset restarted 35 seconds after they were first switched on. With Bluetooth off and a lighter program they ran for 100 seconds without that |
+| Late aiming | Works: the world stays still in quick head turns. Checked in the finished pictures: 74 test dots were on average 0.05 degrees from their true direction, at most 0.3. Every finished SteamVR picture is turned to the newest head position just before it is shown, and a missed picture is replaced by the last one, turned. In a simulation of quick head turns the average (RMS) error fell from about 2 degrees to 0.2 |
+| Colour cameras | Work: a view of the room in SteamVR, upright, in the right size and with the right colours. The headset restarted 35 seconds after they were first switched on. With Bluetooth off, a lighter program and nothing else opening the camera devices it has not happened again so far. About 30 pictures a second, so moving things are less smooth than under Quest OS |
 | Depth sensor | Not ported |
 
 SteamOS restarts the headset into Quest OS after 3 hours, when the cable is unplugged, or when the PC stops answering.
@@ -96,7 +96,7 @@ Let the headset start Quest OS and run `5-boot-steamos.bat` again without restar
 
 ### Level the view
 
-If the world tilts a little when you turn your head: press **Level the view** in the PC window while SteamVR runs, look straight ahead, turn your head left and right, and move the right thumbstick up or down until it stays level. A keeps it, B goes back to 0. The value is in `/var/lib/q3s/view_pitch`, in degrees. The window of `5-boot-steamos.bat` also shows how far the tracker's idea of upright is from the motion sensor's (`q3s-level`).
+On the headset this was tested on, +1.0 degrees made a slight tilt go away. If the world tilts a little when you turn your head: press **Level the view** in the PC window while SteamVR runs, look straight ahead, turn your head left and right, and move the right thumbstick up or down until it stays level. A keeps it, B goes back to 0. The value is in `/var/lib/q3s/view_pitch`, in degrees. The window of `5-boot-steamos.bat` also shows how far the tracker's idea of upright is from the motion sensor's (`q3s-level`).
 
 ### Boundary
 
