@@ -24,6 +24,7 @@ if QUEST3:      # 6 cores that hardly differ: 0-1 up to 2.05 GHz, 2-5 up to 2.36
     STEAM, COMP, WEB, UI, SMALL = range(6), range(2, 6), range(6), range(6), range(2)
     GAME, FAST, OWN = range(6), range(2, 6), range(2, 6)
 LITTLE = range(2)
+MENU = '/tmp/q3menu'                                                # q2vrdash: SteamVR's menu is open
 def kind(cmd):
     """what a program is, by its command line (bytes) -> CPUs of its threads, or None: not ours"""
     a = cmd.replace(b' ', b'\0').split(b'\0'); p = a[0]; n = p.rsplit(b'/', 1)[-1]      # Chromium writes its own over it, with spaces
@@ -47,18 +48,19 @@ def cpus(k, thread, game=False):
     return {'comp': COMP, 'web': WEB, 'gpu': WEB, 'steam': STEAM, 'small': SMALL}[k]
 class Places:
     def __init__(s, proc='/proc', put=getattr(os, 'sched_setaffinity', None), get=getattr(os, 'sched_getaffinity', None),
-                 nice=lambda t, n: os.setpriority(os.PRIO_PROCESS, t, n), clock=time.monotonic, hz=100):
+                 nice=lambda t, n: os.setpriority(os.PRIO_PROCESS, t, n), clock=time.monotonic, hz=100, menu=lambda: QUEST3 and os.path.exists(MENU)):
         s.proc = proc; s.put = put; s.get = get; s.nice = nice; s.clock = clock; s.hz = hz; s.even = '/var/lib/q2/nogamefirst'
         s.seen = {}; s.n = 0                                    # pid: [kind, looks, threads done]
-        s.busy = False                                          # a game runs
+        s.busy = False                                          # a game runs and SteamVR's menu is closed
+        s.menu = menu; s.open = False
         s.games = {}; s.ticks = {}; s.fast = set(); s.at = None # pid: is it a game's; thread: CPU time; threads we moved
     def rd(s, *p):
         with open('/'.join((s.proc,) + p), 'rb') as f: return f.read()
     def step(s):
         s.n += 1
-        busy = any(s.games.values())
-        if s.n % 12 == 1 or QUEST3 and busy != s.busy: s.seen = {}
-        s.busy = busy
+        game = any(s.games.values()); opened = s.menu(); busy = game and not opened
+        if s.n % 12 == 1 or QUEST3 and (busy != s.busy or opened != s.open): s.seen = {}
+        s.busy = busy; lift = QUEST3 and (opened or s.open); s.open = opened
         pids = [p for p in os.listdir(s.proc) if p.isdigit()]
         for p in set(s.seen) - set(pids): del s.seen[p]
         for p in set(s.games) - set(pids): del s.games[p]
@@ -74,6 +76,7 @@ class Places:
                 for t in ts - e[2]:
                     if e[0] != 'server': s.put(int(t), cpus(e[0], s.rd(p, 'task', t, 'comm').decode('latin1').strip(), s.busy))
                     if e[0] in FIRST: s.nice(int(t), FIRST[e[0]])
+                    elif lift and e[0] in ('web', 'gpu', 'steam'): s.nice(int(t), -5 if opened else 0)      # the open menu goes before the game behind it
                 e[2] = ts
             except (OSError, ValueError): e[2] = set()      # gone, or a thread ended meanwhile: again next time
         s.game()
@@ -121,4 +124,6 @@ if __name__ == '__main__':
         if ids != told:                                         # desk-447: for q2vrdash, which finds the best resolution per game
             with open('/run/q2game.n', 'w') as f: f.write(ids)
             os.replace('/run/q2game.n', '/run/q2game'); told = ids
-        time.sleep(5)
+        for _ in range(20):
+            time.sleep(0.25)
+            if QUEST3 and x.menu() != x.open: break

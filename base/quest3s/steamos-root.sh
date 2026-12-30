@@ -179,7 +179,7 @@ ln -sf ../q3s-adb.service $W/multi-user.target.wants/
 
 mkdir -p $W/sysinit.target.wants; ln -sf ../q3s-console.service ../q3s-watch.service $W/sysinit.target.wants/
 # Sound: the DSP plays only for Qualcomm's Android libraries, so a small Android root (--add, /android) holds them.
-rm -f $W/*.wants/q3s-sound.service $W/*.wants/q3s-extras.service $W/*.wants/q3s-motion.service $W/*.wants/q3s-tracking.service $W/*.wants/q3s-room.service $W/*.wants/q3s-view.service $NR/etc/pipewire/pipewire-pulse.conf.d/q3s.conf
+rm -f $W/*.wants/q3s-sound.service $W/*.wants/q3s-extras.service $W/*.wants/q3s-motion.service $W/*.wants/q3s-tracking.service $W/*.wants/q3s-room.service $W/*.wants/q3s-view.service $W/*.wants/q3s-memory.service $NR/etc/pipewire/pipewire-pulse.conf.d/q3s.conf
 if [ -d /android ] || { [ -e /etc/quest3 ] && ! grep -q quest3_basic=1 /proc/cmdline; }; then
   [ ! -d /android ] || { mkdir -p $Q/android; cp -a /android/. $Q/android/; }
   cp /etc/q3s-sound $Q/sound; chmod 755 $Q/sound
@@ -190,11 +190,12 @@ if [ -d /android ] || { [ -e /etc/quest3 ] && ! grep -q quest3_basic=1 /proc/cmd
     printf '[Unit]\nDescription=Quest 3: head rotation\n[Service]\nExecStart=/usr/bin/q3sheadtrack\nRestart=on-failure\nRestartSec=20\nStandardOutput=null\n' > $W/q3s-motion.service
     ( cd /run; : > q3sloaded )   # SteamVR starts by itself: the desktop until then, not the Quest 2's loading picture
     # position tracking from the start, the boundary with the switch for the colour cameras, and their picture in SteamVR
-    cp /etc/q3room $Q/room; cp /etc/q3view $Q/view; chmod 755 $Q/room $Q/view
+    cp /etc/q3room $Q/room; cp /etc/q3view $Q/view; cp /etc/q3memory $Q/memory; chmod 755 $Q/room $Q/view $Q/memory
+    printf '[Unit]\nDescription=Quest 3: memory for games\n[Service]\nExecStart=/opt/q3s/memory\nRestart=on-failure\nRestartSec=20\nStandardOutput=null\n' > $W/q3s-memory.service
     printf '[Unit]\nDescription=Quest 3: position tracking\nAfter=q3s-extras.service q3s-sound.service\n[Service]\nExecStart=/opt/q3s/tracking live\nExecStopPost=-/usr/bin/systemctl stop q3s-meta\nTimeoutStopSec=40\n' > $W/q3s-tracking.service
     printf '[Unit]\nDescription=Quest 3: boundary\n[Service]\nExecStart=/opt/q3s/room\nRestart=always\nRestartSec=3\nStandardOutput=null\n' > $W/q3s-room.service
     printf '[Unit]\nDescription=Quest 3: the room in SteamVR\nStartLimitIntervalSec=0\n[Service]\nUser=steamos\nEnvironment=HOME=/home/steamos DISPLAY=:0 XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\nExecStart=/opt/q3s/view\nRestart=always\nRestartSec=5\nNice=-5\nStandardOutput=kmsg\nStandardError=kmsg\nSyslogIdentifier=q3s-view\n' > $W/q3s-view.service
-    ln -sf ../q3s-extras.service ../q3s-motion.service ../q3s-tracking.service ../q3s-room.service ../q3s-view.service $W/multi-user.target.wants/
+    ln -sf ../q3s-extras.service ../q3s-motion.service ../q3s-tracking.service ../q3s-room.service ../q3s-view.service ../q3s-memory.service $W/multi-user.target.wants/
   fi
   cat > $W/q3s-sound.service <<'UNIT'
 [Unit]

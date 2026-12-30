@@ -1346,6 +1346,99 @@ def test_programs_load():
     assert checked >= 6, checked
 
 
+def test_memory_for_games():
+    files = steamos_files()
+    code = files["etc/q3memory"][0].decode()
+    root = files["etc/q3s"][0].decode()
+    assert "ExecStart=/opt/q3s/memory" in root and "../q3s-memory.service" in root and "cp /etc/q3memory $Q/memory" in root
+    assert "/run/q3sgame" in code and "'/run/q3sgame'" in installed("q3svraffinity") and "'/tmp/q3menu'" in installed("q3svraffinity") and "'/tmp/q3menu'" in installed("q3svrdash")
+    space = {"__name__": "memory"}
+    exec(compile(code, "q3memory", "exec"), space)
+    said = []
+    space["say"] = said.append
+    space["Report"]().step()
+    assert len(said) == 3 and said[0].startswith("of ") and "waiting:" in said[2], said
+    writes, runs, free = [], [], {"MemAvailable": 900}
+    stats = {"zram1": (2000, 800, 0)}
+    space["write"] = lambda path, value: writes.append((path.rsplit("/", 1)[1], str(value)))
+    space["run"] = lambda *c: runs.append(c) or "/dev/loop5"
+    space["area"] = lambda device: stats["zram1"]
+    space["meminfo"] = lambda: free
+    real, exists = space["read"], os.path.exists
+    space["read"] = lambda path, default="": "1\n" if path.endswith("hot_add") else real(path, default)
+    with tempfile.TemporaryDirectory() as folder:
+        space["FILE"], space["OFF"], space["KEEP_FREE"], space["SIZE"] = folder + "/spill.img", folder + "/nospill", 0, 1 << 20
+        try:
+            os.path.exists = lambda path: path == "/dev/zram1" or exists(path)
+            spill = space["Spill"]()
+            spill.start()
+        finally:
+            os.path.exists = exists
+        assert spill.on and spill.device == "zram1", said
+        order = [name for name, _ in writes]
+        assert order.index("backing_dev") < order.index("disksize") and ("swapon", "-p", "200", "/dev/zram1") in runs
+        writes.clear()
+        spill.step()
+        assert writes == [("idle", "all")]
+        writes.clear()
+        spill.step()
+        assert [w[0] for w in writes] == ["writeback_limit", "writeback", "idle"] and writes[0][1] == "102400"
+        writes.clear()
+        free["MemAvailable"] = 3000
+        spill.step()
+        assert writes == [("idle", "all")]
+        free["MemAvailable"] = 1000
+        spill.stop()
+        assert spill.on
+        stats["zram1"] = (100, 50, 20)
+        spill.stop()
+        assert not spill.on and runs[-1] == ("swapoff", "/dev/zram1")
+        broken = space["Spill"]()
+
+        def fail(*c):
+            raise OSError("no such thing")
+        space["run"] = fail
+        broken.start()
+        broken.start()
+        assert broken.failed and not broken.on and "not used for memory" in said[-1]
+        open(space["OFF"], "w").close()
+        off = space["Spill"]()
+        off.start()
+        assert not off.on and not off.failed
+
+
+def test_menu_goes_first():
+    space = {"__name__": "places"}
+    real = os.path.exists
+    try:
+        os.path.exists = lambda p: p == "/opt/q3s/quest3" or real(p)
+        exec(compile(installed("q3svraffinity").split("if __name__ ==")[0], "places", "exec"), space)
+    finally:
+        os.path.exists = real
+    with tempfile.TemporaryDirectory() as folder:
+        def program(pid, command, environ=b""):
+            task = Path(folder, str(pid), "task", str(pid))
+            task.mkdir(parents=True)
+            Path(folder, str(pid), "cmdline").write_bytes(command)
+            Path(folder, str(pid), "environ").write_bytes(environ)
+            (task / "comm").write_text("main\n")
+            (task / "stat").write_text(f"{pid} (main) S " + " ".join(["0"] * 40))
+        program(10, b"/x/steamrtarm64/steamwebhelper\0--type=renderer\0")
+        program(11, b"/opt/steamvr/bin/linuxarm64/vrcompositor\0")
+        program(12, b"Z:\\Gorilla Tag.exe\0", b"SteamGameId=1533390\0")
+        cores, nice, menu = {}, {}, [False]
+        places = space["Places"](proc=folder, put=lambda t, c: cores.__setitem__(t, set(c)), get=lambda t: set(range(6)), nice=nice.__setitem__, menu=lambda: menu[0])
+        for _ in range(4):
+            places.step()
+        assert cores[10] == {0, 1} and cores[11] == {2, 3, 4, 5} and 10 not in nice, (cores, nice)
+        menu[0] = True
+        places.step()
+        assert cores[10] == set(range(6)) and nice[10] == -5 and nice[11] == -10
+        menu[0] = False
+        places.step()
+        assert cores[10] == {0, 1} and nice[10] == 0
+
+
 def test_game_speed():
     files = steamos_files()
     text = {n: files[n][0].decode("utf-8", "replace") for n in ("init.q3s", "etc/q3s", "etc/q3s-hardware")}

@@ -5358,9 +5358,17 @@ def pc_menu(what):
     # the menu of the PC's SteamVR: Valve's streaming client passes this on (what: toggle, open, close)
     try: mailbox(b'svl/client', b'{"type":"remote_dashboard_' + what.encode() + b'"}'); log('PC\'s SteamVR menu: %s' % what)
     except OSError as e: log('PC\'s SteamVR menu: %s failed: %s' % (what, e))
+def menu_mark(on, last=[None]):
+    # Quest 3: q2vraffinity gives the open menu the fast cores
+    if on == last[0]: return
+    try:
+        if on: open('/tmp/q3menu', 'w').close()
+        elif os.path.exists('/tmp/q3menu'): os.remove('/tmp/q3menu')
+        last[0] = on
+    except OSError: pass
 def toggle(who):
     try:
-        on = visible()
+        on = visible(); menu_mark(not on)
         hide() if on else show(b''); log('%s: %s dashboard' % (who, 'close' if on else 'open'))
         if on: opening.due = None
         else: opening.start(time.time(), [k for k in STEAM_KEYS if exists(k)])
@@ -5573,6 +5581,7 @@ def step():
             asked = r[0]
             if r[1] == 'dash': toggle('headset buttons')
         check_opening(now)
+        if opening.due is None: menu_mark(bool(visible()))
         if not power_menu and now - beat > 1.0:                   # q2buttons: we are here, only without a power menu
             beat = now
             with open(REQ + '/ui.n', 'w') as f: f.write('')
@@ -6990,7 +6999,7 @@ class Idle:
             if not p.isdigit(): continue
             try:
                 a, f = s.rd(p, 'stat').rsplit(')', 1); name = a.split('(', 1)[1]; f = f.split()
-                if int(f[21]) * 4 < s.BIG or f[0] in 'TtZ' or name in s.KEEP: continue      # not in s.cpu: watched for a full minute after sleep
+                if int(f[21]) * 4 < s.BIG or f[0] in 'TtZ' or name in s.KEEP or name in s.PAGES and os.path.exists('/opt/q3s/quest3'): continue      # not in s.cpu: watched for a full minute after sleep
                 k = (p, f[19]); s.cpu[k] = t = int(f[11]) + int(f[12])
                 if k not in old or t - old[k] > s.TICKS or s.n < s.wait.get(k, (0, 0))[0]: continue
                 own = lambda: {l.split(':')[0]: int(l.split()[1]) for l in s.rd(p, 'status').splitlines() if l.startswith(('RssAnon:', 'VmLck:'))}
@@ -10144,6 +10153,7 @@ if QUEST3:      # 6 cores that hardly differ: 0-1 up to 2.05 GHz, 2-5 up to 2.36
     STEAM, COMP, WEB, UI, SMALL = range(6), range(2, 6), range(6), range(6), range(2)
     GAME, FAST, OWN = range(6), range(2, 6), range(2, 6)
 LITTLE = range(2)
+MENU = '/tmp/q3menu'                                                # q2vrdash: SteamVR's menu is open
 def kind(cmd):
     """what a program is, by its command line (bytes) -> CPUs of its threads, or None: not ours"""
     a = cmd.replace(b' ', b'\0').split(b'\0'); p = a[0]; n = p.rsplit(b'/', 1)[-1]      # Chromium writes its own over it, with spaces
@@ -10167,18 +10177,19 @@ def cpus(k, thread, game=False):
     return {'comp': COMP, 'web': WEB, 'gpu': WEB, 'steam': STEAM, 'small': SMALL}[k]
 class Places:
     def __init__(s, proc='/proc', put=getattr(os, 'sched_setaffinity', None), get=getattr(os, 'sched_getaffinity', None),
-                 nice=lambda t, n: os.setpriority(os.PRIO_PROCESS, t, n), clock=time.monotonic, hz=100):
+                 nice=lambda t, n: os.setpriority(os.PRIO_PROCESS, t, n), clock=time.monotonic, hz=100, menu=lambda: QUEST3 and os.path.exists(MENU)):
         s.proc = proc; s.put = put; s.get = get; s.nice = nice; s.clock = clock; s.hz = hz; s.even = '/var/lib/q2/nogamefirst'
         s.seen = {}; s.n = 0                                    # pid: [kind, looks, threads done]
-        s.busy = False                                          # a game runs
+        s.busy = False                                          # a game runs and SteamVR's menu is closed
+        s.menu = menu; s.open = False
         s.games = {}; s.ticks = {}; s.fast = set(); s.at = None # pid: is it a game's; thread: CPU time; threads we moved
     def rd(s, *p):
         with open('/'.join((s.proc,) + p), 'rb') as f: return f.read()
     def step(s):
         s.n += 1
-        busy = any(s.games.values())
-        if s.n % 12 == 1 or QUEST3 and busy != s.busy: s.seen = {}
-        s.busy = busy
+        game = any(s.games.values()); opened = s.menu(); busy = game and not opened
+        if s.n % 12 == 1 or QUEST3 and (busy != s.busy or opened != s.open): s.seen = {}
+        s.busy = busy; lift = QUEST3 and (opened or s.open); s.open = opened
         pids = [p for p in os.listdir(s.proc) if p.isdigit()]
         for p in set(s.seen) - set(pids): del s.seen[p]
         for p in set(s.games) - set(pids): del s.games[p]
@@ -10194,6 +10205,7 @@ class Places:
                 for t in ts - e[2]:
                     if e[0] != 'server': s.put(int(t), cpus(e[0], s.rd(p, 'task', t, 'comm').decode('latin1').strip(), s.busy))
                     if e[0] in FIRST: s.nice(int(t), FIRST[e[0]])
+                    elif lift and e[0] in ('web', 'gpu', 'steam'): s.nice(int(t), -5 if opened else 0)      # the open menu goes before the game behind it
                 e[2] = ts
             except (OSError, ValueError): e[2] = set()      # gone, or a thread ended meanwhile: again next time
         s.game()
@@ -10241,7 +10253,9 @@ if __name__ == '__main__':
         if ids != told:                                         # desk-447: for q2vrdash, which finds the best resolution per game
             with open('/run/q2game.n', 'w') as f: f.write(ids)
             os.replace('/run/q2game.n', '/run/q2game'); told = ids
-        time.sleep(5)
+        for _ in range(20):
+            time.sleep(0.25)
+            if QUEST3 and x.menu() != x.open: break
 Q2VRAFF
 chmod 755 "$NR/usr/bin/q2vraffinity"
 cat > "$NR/usr/bin/q2gamescale" <<'Q2GAMESCALE'

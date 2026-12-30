@@ -42,7 +42,7 @@ if [ -e /opt/q3s/quest3 ]; then
   for p in "$U" "$PS"/ucsi-source-psy-*; do
     case $(cat "$p/online" 2>/dev/null) in 1|2) online=1; break ;; esac
   done
-  echo "q3s-power: USB $speed external_power=$online battery=$(cat "$PS/bq27z561-0/status" 2>/dev/null)" > /dev/kmsg
+  echo "q3s-power: USB $speed (the headset can do $(cat /sys/class/udc/*/maximum_speed 2>/dev/null)) external_power=$online battery=$(cat "$PS/bq27z561-0/status" 2>/dev/null)" > /dev/kmsg
   for p in /sys/class/power_supply/*; do echo "q3s-power: ${p##*/} $(cat $p/capacity 2>/dev/null)% $(cat $p/status 2>/dev/null) $(cat $p/current_now 2>/dev/null) uA $(cat $p/online 2>/dev/null) $(cat $p/usb_type 2>/dev/null)" > /dev/kmsg; done
   g=$PS/bq27z561-0; now=$(cat $g/current_now 2>/dev/null | tr -cd 0-9); gives=$(cat "$U/current_now" 2>/dev/null | tr -cd 0-9); s=$(cat $g/status 2>/dev/null)
   if [ "$online" = 0 ]; then t='no power on the cable'

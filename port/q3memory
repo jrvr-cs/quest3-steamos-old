@@ -1,0 +1,256 @@
+#!/usr/bin/python3
+import os
+import subprocess
+import time
+
+GAME, MENU = "/run/q3sgame", "/tmp/q3menu"
+OFF, FILE = "/var/lib/q3s/nospill", "/var/lib/q3s/spill.img"
+SIZE = 4 << 30
+AREA = 6 << 30
+KEEP_FREE = 6 << 30
+SETTLE, ROUND = 14, 45
+ENOUGH = 1800
+STEP = 400
+PAGE = 4096
+
+
+def say(text):
+    try:
+        with open("/dev/kmsg", "w") as f:
+            f.write(f"q3s-memory: {text}\n"[:900])
+    except OSError:
+        print(text, flush=True)
+
+
+def read(path, default=""):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def write(path, value):
+    with open(path, "w") as f:
+        f.write(str(value))
+
+
+def run(*command):
+    return subprocess.run(command, check=True, capture_output=True, text=True, timeout=120).stdout.strip()
+
+
+def meminfo(proc="/proc"):
+    found = {}
+    for line in read(f"{proc}/meminfo").splitlines():
+        name, _, value = line.partition(":")
+        if value.split():
+            found[name] = int(value.split()[0]) >> 10
+    return found
+
+
+def programs(proc="/proc", graphics="/sys/class/kgsl/kgsl/proc"):
+    found, chip = {}, {}
+    for pid in filter(str.isdigit, os.listdir(proc)):
+        fields = {}
+        for line in read(f"{proc}/{pid}/status").splitlines():
+            name, _, value = line.partition(":")
+            if name in ("Name", "RssAnon", "RssShmem", "VmSwap"):
+                fields[name] = value.strip()
+        if "RssAnon" not in fields:
+            continue
+        name = fields["Name"]
+        size = sum(int(fields.get(k, "0").split()[0]) for k in ("RssAnon", "RssShmem", "VmSwap"))
+        found[name] = found.get(name, 0) + size
+        used = 0
+        for kind in ("kernel", "user"):
+            text = read(f"{graphics}/{pid}/{kind}").strip()
+            used += int(text) >> 10 if text.isdigit() else 0
+        if used:
+            chip[name] = chip.get(name, 0) + used
+    top = lambda d, n: ", ".join(f"{k} {v >> 10}" for k, v in sorted(d.items(), key=lambda x: -x[1])[:n] if v >> 10)
+    return top(found, 7), top(chip, 5), sum(chip.values()) >> 10
+
+
+def waits(proc="/proc"):
+    found = []
+    for kind in ("cpu", "memory", "io"):
+        line = read(f"{proc}/pressure/{kind}").split("\n")[0]
+        for part in line.split():
+            if part.startswith("avg60="):
+                found.append(f"{kind} {float(part[6:]):.0f} %")
+    return ", ".join(found)
+
+
+def counters(proc="/proc"):
+    found = dict(line.split() for line in read(f"{proc}/vmstat").splitlines() if len(line.split()) == 2)
+    return int(found.get("pgmajfault", 0)), int(found.get("workingset_refault_file", 0))
+
+
+def area(device):
+    value = read(f"/sys/block/{device}/mm_stat").split()
+    behind = read(f"/sys/block/{device}/bd_stat").split()
+    if len(value) < 3:
+        return None
+    return int(value[0]) >> 20, int(value[2]) >> 20, int(behind[0]) * PAGE >> 20 if behind else 0
+
+
+class Report:
+    def __init__(self):
+        self.last, self.at = counters(), time.monotonic()
+
+    def step(self):
+        m = meminfo()
+        top, chip, total = programs()
+        now, at = counters(), time.monotonic()
+        gone = max(1, at - self.at)
+        faults, files = ((b - a) / gone for a, b in zip(self.last, now))
+        self.last, self.at = now, at
+        cached = m.get("Cached", 0) - m.get("Shmem", 0) + m.get("Buffers", 0)
+        parts = []
+        for device in sorted(d for d in os.listdir("/sys/block") if d.startswith("zram")):
+            a = area(device)
+            if a:
+                parts.append(f"{a[0]} in {a[1]}" + (f" and {a[2]} on the PC" if a[2] else ""))
+        say(f"of {m.get('MemTotal', 0)} MB: {m.get('MemAvailable', 0)} free, programs {m.get('AnonPages', 0)}, shared {m.get('Shmem', 0)}, graphics {total}, files {cached}, "
+            f"kernel {m.get('Slab', 0) + m.get('KernelStack', 0) + m.get('PageTables', 0)}, compressed {'; '.join(parts)}")
+        say(f"with what is compressed: {top}; graphics: {chip}")
+        say(f"waiting: {waits()}; {faults:.0f} pages a second had to be fetched, {files * PAGE / 1048576:.1f} MB a second of program files read again")
+
+
+def threads(proc="/proc", seconds=2):
+    def used():
+        found = {}
+        for pid in filter(str.isdigit, os.listdir(proc)):
+            if ".exe" not in read(f"{proc}/{pid}/comm"):
+                continue
+            try:
+                tasks = os.listdir(f"{proc}/{pid}/task")
+            except OSError:
+                continue
+            for task in tasks:
+                text = read(f"{proc}/{pid}/task/{task}/stat")
+                if ")" in text:
+                    head, tail = text.rsplit(")", 1)
+                    f = tail.split()
+                    found[task] = head.split("(", 1)[1], int(f[11]), int(f[12]), f[36]
+        return found
+    before = used()
+    time.sleep(seconds)
+    after = used()
+    rows = []
+    for task, (name, user, kernel, core) in after.items():
+        if task in before:
+            u, k = user - before[task][1], kernel - before[task][2]
+            rows.append((u + k, f"{name} {(u + k) / seconds:.0f} % ({k / seconds:.0f} kernel, core {core})"))
+    rows.sort(reverse=True)
+    return ", ".join(text for used_, text in rows[:7] if used_)
+
+
+class Spill:
+    def __init__(self):
+        self.device = self.loop = None
+        self.on = self.failed = False
+        self.rounds = 0
+
+    def prepare(self):
+        if self.device:
+            return
+        if not os.path.exists(FILE) or os.path.getsize(FILE) != SIZE:
+            room = os.statvfs(os.path.dirname(FILE))
+            if room.f_bavail * room.f_frsize < SIZE + KEEP_FREE:
+                raise OSError("not enough room on SteamOS's disk")
+            if os.path.exists(FILE):
+                os.remove(FILE)
+            os.close(os.open(FILE, os.O_CREAT | os.O_WRONLY, 0o600))
+            run("chattr", "+C", FILE)
+            run("fallocate", "-l", str(SIZE), FILE)
+        self.loop = run("losetup", "--find", "--show", "--sector-size", str(PAGE), "--direct-io=on", FILE)
+        number = read("/sys/class/zram-control/hot_add").strip()
+        if not number.isdigit():
+            raise OSError("no second compressed area")
+        base = f"/sys/block/zram{number}"
+        write(f"{base}/comp_algorithm", "lz4")
+        write(f"{base}/backing_dev", self.loop)
+        write(f"{base}/disksize", AREA)
+        self.device = f"zram{number}"
+        for _ in range(50):
+            if os.path.exists(f"/dev/{self.device}"):
+                break
+            time.sleep(0.1)
+
+    def start(self):
+        if self.on or self.failed or os.path.exists(OFF):
+            return
+        try:
+            self.prepare()
+            run("mkswap", f"/dev/{self.device}")
+            run("swapon", "-p", "200", f"/dev/{self.device}")
+            write(f"/sys/block/{self.device}/writeback_limit_enable", 1)
+            self.on, self.rounds = True, 0
+            say("memory the game does not use goes to the PC's disk")
+        except (OSError, subprocess.SubprocessError) as e:
+            self.failed = True
+            detail = getattr(e, "stderr", None) or e
+            say(f"the PC's disk is not used for memory: {str(detail).strip()[:200]}")
+
+    def step(self):
+        if not self.on:
+            return 0
+        base = f"/sys/block/{self.device}"
+        before, moved = area(self.device), 0
+        if self.rounds and meminfo().get("MemAvailable", 0) < ENOUGH:
+            write(f"{base}/writeback_limit", (STEP << 20) // PAGE)
+            try:
+                write(f"{base}/writeback", "idle")
+            except OSError:
+                pass
+            now = area(self.device)
+            moved = now[2] - before[2] if now and before else 0
+        write(f"{base}/idle", "all")
+        self.rounds += 1
+        return moved
+
+    def stop(self):
+        if not self.on:
+            return
+        used = area(self.device)
+        if used and used[0] + 500 > meminfo().get("MemAvailable", 0):
+            return
+        try:
+            run("swapoff", f"/dev/{self.device}")
+            self.on = False
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def main():
+    os.nice(5)
+    spill, report = Spill(), Report()
+    game, begun, ended, told, moved = "", 0, 0, 0, 0
+    while True:
+        now = time.monotonic()
+        current = read(GAME).strip()
+        if current and not game:
+            begun, moved = now, now
+        if game and not current:
+            ended = now
+        game = current
+        if game and now - begun > SETTLE:
+            spill.start()
+        if game and spill.on and now - moved > ROUND and not os.path.exists(MENU):
+            spill.step()
+            moved = time.monotonic()
+        if not game and ended and now - ended > 60:
+            spill.stop()
+            ended = 0
+        if game and now - told > 60:
+            told = now
+            report.step()
+            busy = threads()
+            if busy:
+                say(f"the game's busiest threads: {busy}")
+        time.sleep(3)
+
+
+if __name__ == "__main__":
+    main()

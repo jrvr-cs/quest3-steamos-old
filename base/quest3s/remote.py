@@ -137,6 +137,7 @@ ACTIONS = {'vr': ['/usr/bin/q3svr', 'toggle'], 'centre': ['/bin/sh', '-c', '/usr
            'level': ['/opt/q3s/room', 'level'],
            'game': ['systemd-run', '--collect', '--unit', 'q3s-gamereport', '/opt/q3s/tracking', 'game'],
            'picture': ['/bin/sh', '-c', 'f=/var/lib/q3s/gamelinear; t=/tmp/q3gamelinear; if [ -e $f ]; then rm -f $f $t; w="as SteamVR has them (normal)"; else touch $f $t; chmod 644 $t; w="plain, uncompressed"; fi; echo "q3s-room: pictures of games from the next start of a game on: $w" > /dev/kmsg'],
+           'memory': ['/bin/sh', '-c', 'f=/var/lib/q3s/nospill; if [ -e $f ]; then rm -f $f; w=on; else touch $f; w=off; fi; echo "q3s-memory: moving unused memory to the PC: $w from the next start of SteamOS on" > /dev/kmsg'],
            'bluetooth': ['/bin/sh', '-c', 'f=/var/lib/q3s/bluetooth; [ -e $f ] && rm $f || touch $f'],
            'check': ['systemd-run', '--collect', '--unit', 'q3s-trackingtest', '/opt/q3s/tracking', 'check']}
 

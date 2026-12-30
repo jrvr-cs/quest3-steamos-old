@@ -102,6 +102,8 @@ While a VR game runs, the window of `5-boot-steamos.bat` shows its pictures per 
 
 If a game shows coloured blocks or lines, **Game colours wrong?** switches how its pictures are handed to SteamVR: as the graphics driver does it (normal), or plain. Start the game again after it.
 
+Windows games made for a PC need more memory than the headset's 8 GB leave: in Gorilla Tag 5 GB lay compressed and the picture rate fell from 44 to 11. While a game runs, what it has not used for about a minute now goes to a file of 4 GB on SteamOS's disk on the PC (`port/q3memory`, not confirmed on a headset yet). **Memory on the PC on / off** switches that from the next start on. When SteamVR's menu opens, Steam's pages get all cores and go before the game. Every minute the log says what the memory is used for. With a USB 3 cable and port, everything SteamOS loads comes faster; the log's `USB` line says which speed the connection has and which one the headset can do.
+
 During large downloads position tracking could stop for one to two minutes, because Meta's sensor program waited for the disk. Its log files now lie in memory, its program files stay in memory, and the threads that read the sensors go first. Not confirmed yet.
 
 ### Bluetooth
