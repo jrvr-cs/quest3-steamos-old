@@ -61,6 +61,10 @@ The LED in the test: blue means the kernel started, green means USB is up, red m
 
 SteamOS restarts the headset into Quest OS after 24 hours, when the cable is unplugged, or when the PC stops answering.
 
+### Startup animation and sound
+
+A normal RAM boot plays the Steam Frame startup movie from `steamui/movies/steamframe_startup_450x450.webm` in the installed Steam client. The movie uses the headset's saved lens alignment, and its original audio track plays through the Quest 3 speaker output with the existing volume limiter. The loading picture remains available when the movie is missing. Startup sound is skipped in `--basic` mode and when wired headphones are connected.
+
 ### Head tracking
 
 Press Ctrl+Alt+K once in the PC window and follow the text in the headset: look straight ahead, down, and ahead again. This measures how the motion sensor sits in the headset and is kept in `/var/lib/q3s/imu-mount`. After that the desktop stays in place when you turn your head. Ctrl+Alt+C puts it in front of you again.
