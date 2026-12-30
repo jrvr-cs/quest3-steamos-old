@@ -165,15 +165,19 @@ The `build` workflow compiles the kernel, the SteamVR driver and the headset pro
 
 | Folder | Contents |
 | --- | --- |
+| `base/` | The Quest 2 and 3S port this is built on, with the Quest 3's changes. See [base/README.md](base/README.md) |
 | `kernel/` | Kernel options SteamOS needs, added to Meta's Quest 3 configuration |
-| `patches/` | Quest 3 changes to the Quest 2 and 3S port, and a build fix for newer compilers |
+| `patches/` | Changes to Meta's kernel: sound, Bluetooth, and a build fix for newer compilers |
 | `port/` | Packs the parts, and the tests |
 | `src/` | Programs for the headset, and the build script for the SteamVR driver, its display layer and the tracking guard |
+| `third_party/` | The Vulkan headers the display layer needs (Khronos, Apache-2.0 or MIT) |
 | `tools/` | The scripts behind the `.bat` files |
+
+A build fetches two things that are too large for a repository: Meta's kernel source from GitHub and the compiler it is made for from Google. Everything else is here.
 
 ## Credits
 
-- [Pubert-CS/quest2-steamos](https://github.com/Pubert-CS/quest2-steamos), based on [URFAVF3MBOY's original port](https://github.com/URFAVF3MBOY/quest2-steamos) (MIT). This project is a set of changes on top of its Quest 3S support. `tools/q3s_serve.py`, `tools/q3s_remote.py` and `tools/steamos_fetch.py` come from there.
+- [Pubert-CS/quest2-steamos](https://github.com/Pubert-CS/quest2-steamos), based on [URFAVF3MBOY's original port](https://github.com/URFAVF3MBOY/quest2-steamos) (MIT). This project started as changes to its Quest 3S support, and `base/` is a copy of the parts it needs. `tools/q3s_serve.py`, `tools/q3s_remote.py` and `tools/steamos_fetch.py` come from there.
 - [reframed-vr’s Quest 3 tracking notes](https://github.com/Producdevity/reframed-vr/blob/master/docs/quest3-tracking-protocol.md), for the Eureka IMU sample format and fallback gain values
 - [nicolas-riera/Quest1-SteamOS](https://github.com/nicolas-riera/Quest1-SteamOS) (MIT), for the idea of keeping everything in RAM
 - [Meta's kernel source](https://github.com/facebookincubator/oculus-linux-kernel) (GPL-2.0). `patches/kernel-newer-clang.patch` is GPL-2.0 too.

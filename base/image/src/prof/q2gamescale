@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+# desk-446: VR games render fewer pixels.  Beat Saber's menu needed 14.7 ms of GPU time per frame (10.3 its own, 4.4 SteamVR's)
+# where 72 Hz leaves 13.9: a new picture only every 22.7 ms.  SteamVR has a resolution per game ("steam.app.<id>" /
+# resolutionScale, % of the pixels): every installed game gets ours, unless the user picked one.  Menus, the theater screen and
+# PC VR keep the full resolution.  desk-447: "auto" = what q2vrdash found out by measuring the game, 70 for one it doesn't know yet.
+#   q2gamescale <steamvr.vrsettings> <Steam folder> <percent (100 = off) or "auto"> <folder: set.json = what we set, games.json = measured>
+import glob, json, os, re, sys
+TOOLS = re.compile(r'^(Proton|Steam Linux Runtime|SteamVR|Steamworks|Lepton)', re.I)
+def games(steam):
+    libs = {steam}
+    try: libs |= set(re.findall(r'"path"\s+"([^"]+)"', open(steam + '/steamapps/libraryfolders.vdf', encoding='utf-8', errors='replace').read()))
+    except OSError: pass
+    for f in sorted(g for l in libs for g in glob.glob(glob.escape(l) + '/steamapps/appmanifest_*.acf')):
+        try: t = open(f, encoding='utf-8', errors='replace').read()
+        except OSError: continue
+        n = re.search(r'"name"\s+"([^"]*)"', t); i = re.search(r'appmanifest_(\d+)\.acf$', f)
+        if i and not (n and TOOLS.match(n[1])): yield i[1]
+def apply(conf, ids, percent, ours, learned={}):
+    """conf: SteamVR's settings, changed in place; ours: {app id: what we set last time} -> the new one"""
+    new = {}
+    for i in sorted(set(ids) | set(ours)):
+        k = 'steam.app.' + i; app = conf.get(k); app = app if isinstance(app, dict) else {}
+        have = app.get('resolutionScale')
+        if have is not None and have != ours.get(i): continue      # the user's
+        want = learned.get(i, percent)
+        if want == 100 and i not in learned:
+            if app.pop('resolutionScale', None) is not None and not app: conf.pop(k, None)
+        else: app['resolutionScale'] = want; conf[k] = app; new[i] = want
+    return new
+def write(p, x):
+    with open(p + '.q2new', 'w') as f: json.dump(x, f, indent=3, sort_keys=True)
+    os.replace(p + '.q2new', p)
+def read(p):
+    try: x = json.load(open(p)); return x if isinstance(x, dict) else {}
+    except (OSError, ValueError): return {}
+if __name__ == '__main__':
+    conf_p, steam, percent, state = sys.argv[1:5]; auto = percent == 'auto'; percent = 70 if auto else min(100, max(40, int(percent)))
+    learned = {i: min(100, max(50, int(g['scale']))) for i, g in read(state + '/games.json').items() if isinstance(g, dict) and str(g.get('scale')).isdigit()} if auto else {}
+    conf = json.load(open(conf_p)); new = apply(conf, games(steam), percent, read(state + '/set.json'), learned); write(state + '/set.json', new); write(conf_p, conf)
+    print('%d games, %d %% or as measured: %s' % (len(new), percent, ' '.join('%s=%d' % x for x in sorted(learned.items()) if x[0] in new) or 'none yet'))

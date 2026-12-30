@@ -1,0 +1,5 @@
+[Unit]
+Description=Quest settings chosen in the headset
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /opt/q2apps/settings.py

@@ -1,0 +1,11 @@
+[Unit]
+Description=Quest single-eye screenshot and recording source
+After=local-fs.target
+[Service]
+ExecStart=/usr/bin/python3 /opt/q2apps/scanout.py
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run
+PrivateTmp=yes

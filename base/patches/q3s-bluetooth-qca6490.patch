@@ -1,0 +1,13 @@
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -242,7 +242,8 @@ static enum qca_btsoc_type qca_soc_type(struct hci_uart *hu)
+ 
+ 		soc_type = qsd->btsoc_type;
+ 	} else {
+-		soc_type = QCA_ROME;
++		/* Quest 3S: the QCA6490 answers in the format of the QCA6390 and newer (firmware names qca/ht*) */
++		soc_type = QCA_QCA6390;
+ 	}
+ 
+ 	return soc_type;

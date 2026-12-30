@@ -3,9 +3,11 @@ import gzip
 import os
 import re
 import sys
+import tarfile
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent.parent
+BASE = PROJECT / "base"
 LIMIT = 24_000_000
 NEVER = {"ntsync.ko", "ufs_qcom.ko", "ufshcd-crypto-qti.ko", "pdfu_initiator.ko", "sensorlock.ko"}
 QUEST3_LATE = set("""slimbus.ko bq27xxx_battery.ko bq27xxx_battery_i2c.ko qti_cpufreq_cdev.ko qti_devfreq_cdev.ko qti_qmi_cdev.ko
@@ -49,40 +51,44 @@ def archive(pack, files):
     return gzip.compress(body + pack.newc("TRAILER!!!", b"", 0, 0), 9, mtime=0)
 
 
+def start_tools(pack):
+    with tarfile.open(BASE / "start" / "port-tools.tar.gz") as tools:
+        files = [(i.name, tools.extractfile(i).read() if i.isfile() else b"", (0o40000 if i.isdir() else 0o100000) | i.mode) for i in tools]
+    return gzip.compress(b"".join(pack.newc(n, d, m, 1 + i) for i, (n, d, m) in enumerate(files)) + pack.newc("TRAILER!!!", b"", 0, 0), 1, mtime=0)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--upstream", required=True, type=Path)
     ap.add_argument("--kernel", required=True)
     ap.add_argument("--modules", required=True)
     ap.add_argument("--programs", required=True, type=Path)
     a = ap.parse_args()
-    sys.path.insert(0, str(a.upstream / "quest3s"))
+    sys.path.insert(0, str(BASE / "quest3s"))
     import pack_ramtest as pack
 
     kernel, drivers = pack.built(a.kernel, a.modules)
-    base = (a.upstream / "boot_steamos_usb.img").read_bytes()
-    alpine, port = pack.alpine(base)
+    alpine = (BASE / "start" / "alpine.cpio.gz").read_bytes()
     program = lambda n: (a.programs / n).read_bytes()
     text = lambda p: p.read_bytes().replace(b"\r\n", b"\n")
-    late = text(a.upstream / "quest3s" / "modules.load.late").decode().split()
+    late = text(BASE / "quest3s" / "modules.load.late").decode().split()
     have = {os.path.basename(n) for n, _, _ in drivers}
     lost = [m for m in late if m not in have]
     print("late drivers this kernel does not have:", " ".join(lost) or "none")
 
     console = {
-        "init": (retitle(text(a.upstream / "quest3s" / "init-ramtest")), 0o100755),
+        "init": (retitle(text(BASE / "quest3s" / "init-ramtest")), 0o100755),
         "etc/quest3": (b"", 0o100644),
         "bin/q3report": (text(PROJECT / "port" / "q3report"), 0o100755),
         "bin/q3serve": (program("q3serve"), 0o100755),
         "bin/qscreen": (program("qscreen"), 0o100755),
         "usr/bin/qscreen": (program("qscreen"), 0o100755),
     }
-    wanted = text(a.upstream / "config" / "quest3s-modules.txt").decode().split()
+    wanted = text(BASE / "config" / "quest3s-modules.txt").decode().split()
     named = {n.removesuffix(".ko").replace("-", "_"): n for n in have}
     early = [named[w] for w in wanted if w in named and named[w] not in late and w not in LEFT_OUT]
     console["etc/quest3-modules"] = (("\n".join(early) + "\n").encode(), 0o100644)
     console.update({n: (d, m) for n, d, m in drivers if os.path.basename(n) not in NEVER})
-    system = {n: (retitle(d), m) for n, d, m in pack.tools(port)}
+    system = {n: (retitle(d), m) for n, d, m in pack.tools(start_tools(pack))}
     for n, d, m in pack.steamos(a.programs / "q3nbd"):
         system[n] = (d if n.endswith("modules.load.late") else retitle(d), m)
     release = re.search(rb"Linux version (\S+)", kernel)[1].decode()
@@ -101,8 +107,8 @@ def main():
         if name not in system:
             sys.exit(f"{name} is not where it was")
         system[name] = (quest3_names(own), 0o100644)
-    island = a.upstream / "image" / "src" / "island"
-    for name, data in (("island-inner.sh", retitle(text(a.upstream / "quest3s" / "island-inner.sh"))), ("q2logd.py", text(island / "q2logd.py")),
+    island = BASE / "image" / "src" / "island"
+    for name, data in (("island-inner.sh", retitle(text(BASE / "quest3s" / "island-inner.sh"))), ("q2logd.py", text(island / "q2logd.py")),
                        ("q2ctlinput.py", text(island / "q2ctlinput.py")), ("q2metapose", program("q2metapose")), ("q2/libq2island.so", program("libq2island.so")),
                        ("q2/q2islandhost", program("q2islandhost")), ("q2/q2haptics", program("q2haptics")), ("q2/q3eyes", program("q3eyes")),
                        ("q3eyesmap", text(PROJECT / "port" / "q3eyesmap")), ("q3look", text(PROJECT / "port" / "q3look")), ("q3look.py", text(PROJECT / "port" / "q3look")), ("q3check", text(PROJECT / "port" / "q3check")), ("q3level", text(PROJECT / "port" / "q3level")), ("q3hold", text(PROJECT / "port" / "q3hold"))):

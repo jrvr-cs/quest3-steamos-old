@@ -1,0 +1,49 @@
+{
+    "file_format_version": "1.0.0",
+    "api_layer": {
+        "name": "XR_APILAYER_Q2_quest",
+        "library_path": "/data/q2quest/libXrApiLayer_Q2_quest.so",
+        "api_version": "1.0",
+        "implementation_version": "1",
+        "description": "Quest APKs on a Quest 2",
+        "disable_environment": "Q2_QUEST_LAYER_OFF",
+        "instance_extensions": [
+            {
+                "name": "XR_OCULUS_common_reference_spaces",
+                "extension_version": "1"
+            },
+            {
+                "name": "XR_EXT_performance_settings",
+                "extension_version": "4"
+            },
+            {
+                "name": "XR_KHR_android_thread_settings",
+                "extension_version": "6"
+            },
+            {
+                "name": "XR_FB_color_space",
+                "extension_version": "3"
+            },
+            {
+                "name": "XR_KHR_convert_timespec_time",
+                "extension_version": "1"
+            },
+            {
+                "name": "XR_FB_haptic_amplitude_envelope",
+                "extension_version": "1"
+            },
+            {
+                "name": "XR_FB_haptic_pcm",
+                "extension_version": "1"
+            },
+            {
+                "name": "XR_FB_hand_tracking_aim",
+                "extension_version": "2"
+            },
+            {
+                "name": "XR_FB_swapchain_update_state_opengl_es",
+                "extension_version": "1"
+            }
+        ]
+    }
+}

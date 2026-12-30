@@ -1,0 +1,1669 @@
+#!/usr/bin/python3
+# q2sleep (desk-435) - sleep mode of the Quest 2 port.  Same text as in src/init/init.  See docs/SLEEP.md.
+#
+#   q2sleep systemd   what "sleep" runs (systemd-suspend.service): standby if /var/lib/q2/sleepstandby exists (the default),
+#                     else deep if /var/lib/q2/allowsuspend exists, else refused.
+#   q2sleep standby   Screen off, sound muted, Steam, SteamVR and games stopped (SIGSTOP), GPU allowed to power down.  The
+#                     kernel stays awake (never writes /sys/power/state).  Wakes on the power or a volume button,
+#                     /run/q2sleep/wake or a signal.  Switches the headset off when the battery is nearly empty.
+#                     Files in /var/lib/q2: sleeptimeout, sleeptracking, sleepoff, sleepprox, sleepnofreeze, sleepnomute.
+#   q2sleep deep      EXPERIMENTAL, UNVERIFIED: kernel "mem" suspend through systemd-sleep, always with an RTC alarm that
+#                     wakes it again (sleeptimeout, default 120 s).  Files: sleepprox, sleepbt_off, sleepmode, sleeptimeout.
+#   q2sleep wake      wakes a standby
+#   q2sleep recover   puts back what a killed standby left behind
+#   q2sleep watch     q2-autosleep.service: sleeps when the headset was taken off (/var/lib/q2/autosleep = seconds)
+#   q2sleep status    (default) shows the settings and the state
+#
+# For one run as root, without files: Q2SLEEP_PROX=1, Q2SLEEP_SLEEPBT_OFF=1, Q2SLEEP_NOBT=1, Q2SLEEP_NOMUTE=1,
+# Q2SLEEP_NOFREEZE=1, Q2SLEEP_TIMEOUT=<s>, Q2SLEEP_MODE=deep|s2idle.  "systemd" chooses its mode by the files only.
+#
+# Never mounts a Meta partition writable (persist: losetup -r, ro,noload) and never touches firmware images; of
+# /sys/class/firmware it only answers the four small PROX_PS_* numbers.  Everything it changes is put back in `finally`.
+
+import array
+import calendar
+import errno
+import fcntl
+import json
+import os
+import pwd
+import re
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+Q2_DIR = '/var/lib/q2'
+RUN_DIR = '/run/q2sleep'
+KMS_SOCK = '/run/q2kms-ctl.sock'
+KMS_FD_SOCK = '/run/q2kms.sock'   # q2kmsd hands its DRM file (it owns the display) to root programs here
+SYSTEMD_SLEEP = '/usr/lib/systemd/systemd-sleep'
+PROX_DEV = '/dev/syncboss_powerstate0'
+PROX_FW_NAMES = ('PROX_PS_CAL_VERSION', 'PROX_PS_CANC', 'PROX_PS_THDL', 'PROX_PS_THDH')
+CAL_RE = re.compile(r'^\+?[0-9]+$')
+
+ENV_FLAG_MAP = {
+    'sleepprox': 'Q2SLEEP_PROX',
+    'sleepbt_off': 'Q2SLEEP_SLEEPBT_OFF',
+    'nobt': 'Q2SLEEP_NOBT',
+    'sleepnomute': 'Q2SLEEP_NOMUTE',
+    'sleepnofreeze': 'Q2SLEEP_NOFREEZE',
+    'sleepstandby': 'Q2SLEEP_SLEEPSTANDBY',
+    'allowsuspend': 'Q2SLEEP_ALLOWSUSPEND',
+}
+
+EV = struct.Struct('=qqHHi')   # Linux LP64 struct input_event (24 B): sec, usec, type, code, value
+KEY_POWER, KEY_VOLUP, KEY_VOLDOWN = 116, 115, 114
+EV_KEY = 1
+BUTTONS = {KEY_POWER: 'power', KEY_VOLUP: 'vol+', KEY_VOLDOWN: 'vol-'}
+
+SIGSTOP, SIGCONT = 19, 18
+FIRST_SUBUID = 100000
+LOW_BATTERY = 5   # percent
+# The user's processes that standby leaves running: sound (it would drop its clients), message buses, logins.  /proc cuts
+# names to 15 characters.
+KEEP_RUNNING = frozenset(('pipewire', 'pipewire-pulse', 'wireplumber', 'pulseaudio', 'systemd', '(sd-pam)', 'dbus-daemon',
+                          'dbus-broker', 'dbus-broker-lau', 'dbus-run-sessio', 'sshd', 'sshd-session'))
+
+
+def new_undo():
+    return {'planes': [], 'crtc': [], 'pids': [], 'wrappers': [], 'knobs': [], 'kms': False, 'muted': False, 'island': False}
+
+
+def parse_prox(data):
+    """syncboss driver message (packed: header version, header length, from_driver, ..., u32 type, u32 data) -> worn or not,
+    None for anything else.  The two numbers come last in every version of the header."""
+    if not 11 <= len(data) <= 40 or data[2] != 1:
+        return None
+    typ, val = struct.unpack('<II', data[-8:])
+    return {2: True, 3: False}.get(val) if typ == 2 else None   # POWERSTATE: PROX_ON, PROX_OFF
+
+
+def _ioc(direction, nr, size, typ=0x70):
+    # asm-generic ioctl encoding (arm64): dir in bits 30..31, size in 16..29, type in 8..15, nr in 0..7
+    return (direction << 30) | (size << 16) | (typ << 8) | nr
+
+
+# 5cbc include/uapi/linux/rtc.h: RTC_RD_TIME _IOR('p',0x09,rtc_time[9*int]=36B),
+# RTC_WKALM_SET _IOW('p',0x0f,rtc_wkalrm=40B), RTC_WKALM_RD _IOR('p',0x10,rtc_wkalrm=40B)
+RTC_RD_TIME = _ioc(2, 0x09, 36)
+RTC_WKALM_SET = _ioc(1, 0x0F, 40)
+RTC_WKALM_RD = _ioc(2, 0x10, 40)
+RTC_TIME_FMT = '<9i'
+RTC_WKALRM_FMT = '<BB2x9i'
+
+
+def rtc_time_to_epoch(vals):
+    # struct rtc_time: sec, min, hour, mday, mon (0-based), year (since 1900), wday, yday, isdst.  Kernel rtc_tm_to_time64 uses UTC.
+    return int(calendar.timegm((int(vals[5]) + 1900, int(vals[4]) + 1, int(vals[3]), int(vals[2]), int(vals[1]), int(vals[0]))))
+
+
+def epoch_to_rtc_time(epoch):
+    t = time.gmtime(int(epoch))
+    # python tm_wday is Monday=0 -> C tm_wday Sunday=0; python tm_yday is 1-based -> C 0-based
+    return (t.tm_sec, t.tm_min, t.tm_hour, t.tm_mday, t.tm_mon - 1, t.tm_year - 1900,
+            (t.tm_wday + 1) % 7, t.tm_yday - 1, 0)
+
+
+def pack_wkalrm(enabled, epoch):
+    return struct.pack(RTC_WKALRM_FMT, 1 if enabled else 0, 0, *epoch_to_rtc_time(epoch))
+
+
+def parse_cal_bytes(raw):
+    """Validate one PROX_PS_* payload exactly like kernel syncboss_powerstate.c read_cal_int (size < 16, kstrtou32 base 10)."""
+    if raw is None or len(raw) == 0 or len(raw) >= 16:
+        raise ValueError('cal file size %s out of range (need 1..15 bytes)' % (len(raw) if raw is not None else None))
+    try:
+        s = raw.decode('ascii')
+    except UnicodeDecodeError as e:
+        raise ValueError('non-ascii cal bytes')
+    t = s.strip()
+    if not CAL_RE.match(t):
+        raise ValueError('not an unsigned decimal integer: %r' % t)
+    v = int(t, 10)
+    if v > 0xFFFFFFFF:
+        raise ValueError('u32 overflow: %d' % v)
+    return v
+
+
+def clamp_int(text, default, lo, hi):
+    try:
+        v = int(str(text).strip(), 10)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, v))
+
+
+class PreflightError(Exception):
+    pass
+
+
+class SleepInterrupted(Exception):
+    pass
+
+
+def default_run_cmd(args, timeout=15, env=None, input_text=None):
+    try:
+        r = subprocess.run(args, timeout=timeout, env=env, input=input_text,
+                           capture_output=True, text=True)
+        return r.returncode, r.stdout or '', r.stderr or ''
+    except subprocess.TimeoutExpired as e:
+        return 124, (e.stdout or '') if isinstance(e.stdout, str) else '', 'timeout after %ss' % timeout
+    except OSError as e:
+        return 127, '', str(e)
+
+
+def drm_ioctl(fd, nr, data):
+    b = bytearray(data)
+    fcntl.ioctl(fd, (3 << 30) | (len(b) << 16) | (0x64 << 8) | nr, b, True)
+    return b
+
+
+def drm_props(fd, obj, kind, names):
+    """{property name: (property id, value)}; names caches the names by id."""
+    def ptr(a):
+        return a.buffer_info()[0]
+    k = struct.unpack_from('<I', drm_ioctl(fd, 0xB9, struct.pack('<QQIII4x', 0, 0, 0, obj, kind)), 16)[0]
+    pid, val = array.array('I', [0] * max(1, k)), array.array('Q', [0] * max(1, k))
+    drm_ioctl(fd, 0xB9, struct.pack('<QQIII4x', ptr(pid), ptr(val), k, obj, kind))
+    for i in pid[:k]:
+        if i not in names:
+            names[i] = bytes(drm_ioctl(fd, 0xAA, struct.pack('<QQII32sII', 0, 0, i, 0, b'', 0, 0))[24:56]).split(b'\0')[0].decode('latin1')
+    return {names[i]: (i, v) for i, v in zip(pid[:k], val[:k])}
+
+
+def drm_planes(fd):
+    """{plane: {property name: (property id, value)}}"""
+    n = struct.unpack_from('<I', drm_ioctl(fd, 0xB5, struct.pack('<QI4x', 0, 0)), 8)[0]
+    ids = array.array('I', [0] * max(1, n))
+    drm_ioctl(fd, 0xB5, struct.pack('<QI4x', ids.buffer_info()[0], n))
+    names = {}
+    return {plane: drm_props(fd, plane, 0xeeeeeeee, names) for plane in ids[:n]}
+
+
+def drm_atomic(fd, req, modeset=False):
+    """[[object, [[property id, value], ...]], ...] in one blocking commit.  modeset = ALLOW_MODESET, to switch the panel."""
+    objs, cnt = array.array('I', [o for o, _ in req]), array.array('I', [len(x) for _, x in req])
+    ids, val = array.array('I', [i for _, x in req for i, _ in x]), array.array('Q', [v for _, x in req for _, v in x])
+    drm_ioctl(fd, 0xBC, struct.pack('<IIQQQQQQ', 0x400 if modeset else 0, len(objs), *([a.buffer_info()[0] for a in (objs, cnt, ids, val)] + [0, 0])))
+
+
+class SleepSession:
+    def __init__(self, root='', run_cmd=None, sleep_fn=None, mono_fn=None, ioctl_fn=None,
+                 select_fn=None, popen_fn=None, kill_fn=None):
+        self.root = root.rstrip('/')
+        self._run_cmd = run_cmd or default_run_cmd
+        self.sleep = sleep_fn or time.sleep
+        self.mono = mono_fn or time.monotonic
+        if ioctl_fn is None:
+            ioctl_fn = lambda fd, req, buf, mutate=True: fcntl.ioctl(fd, req, buf, mutate)
+        self.ioctl_fn = ioctl_fn
+        self.select_fn = select_fn or select.select
+        self.popen_fn = popen_fn or subprocess.Popen
+        self.kill_fn = kill_fn or os.kill
+
+        self.run_dir = self.p(RUN_DIR)
+        self.q2_dir = self.p(Q2_DIR)
+        self.ignore_path = os.path.join(self.run_dir, 'ignore')
+        self.wake_path = os.path.join(self.run_dir, 'wake')
+        self.state_path = os.path.join(self.run_dir, 'state')
+        self.undo_path = os.path.join(self.run_dir, 'restore.json')
+        self.undo = new_undo()
+        self.lock_path = self.p('/run/q2sleep.lock')
+        self.log_path = self.p('/var/log/q2/sleep.txt')
+        self.state = 'init'
+        self.lock_fd = None
+        self.stop_requested = False
+        self._old_sig = {}
+        self.ignore_active = False
+        self.kms_blanked = False
+        self.audio_token = None
+        self.stats_before = {}
+
+    # ---- filesystem / logging helpers -------------------------------------------------------------
+
+    def p(self, path):
+        return self.root + path if self.root else path
+
+    @staticmethod
+    def write_bytes(path, data):
+        with open(path, 'wb') as f:
+            f.write(data)
+            f.flush()
+
+    @staticmethod
+    def read_bytes(path):
+        with open(path, 'rb') as f:
+            return f.read()
+
+    def read_text(self, path, default=None):
+        try:
+            return self.read_bytes(path).decode('utf-8', 'replace').strip()
+        except OSError:
+            return default
+
+    def unlink_quiet(self, path):
+        try:
+            os.unlink(path)
+            return True
+        except OSError:
+            return False
+
+    def kmsg(self, msg):
+        try:
+            fd = os.open(self.p('/dev/kmsg'), os.O_WRONLY | os.O_CLOEXEC)
+            try:
+                os.write(fd, msg.encode('utf-8', 'replace')[:900] + b'\n')
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+    def log(self, msg, to_kmsg=False):
+        line = '%s %s' % (time.strftime('%H:%M:%S'), msg)
+        try:
+            os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+            with open(self.log_path, 'a', encoding='utf-8', newline='\n') as f:
+                f.write(line + '\n')
+                f.flush()
+        except Exception:
+            pass
+        try:
+            sys.stdout.write(line + '\n')
+            sys.stdout.flush()
+        except Exception:
+            pass
+        if to_kmsg:
+            self.kmsg('q2sleep: ' + msg)
+
+    def set_state(self, s):
+        self.state = s
+        try:
+            os.makedirs(self.run_dir, exist_ok=True)
+            tmp = self.state_path + '.tmp'
+            self.write_bytes(tmp, (s + '\n').encode('utf-8'))
+            os.replace(tmp, self.state_path)
+        except OSError:
+            pass
+
+    def has_flag(self, name):
+        return os.path.exists(os.path.join(self.q2_dir, name))
+
+    def flag_on(self, name):
+        if os.environ.get(ENV_FLAG_MAP.get(name, 'Q2SLEEP_' + name.upper()), '') == '1':
+            return True
+        return self.has_flag(name)
+
+    def flag_int(self, name, default, lo, hi):
+        if name == 'sleeptimeout' and os.environ.get('Q2SLEEP_TIMEOUT'):
+            return clamp_int(os.environ.get('Q2SLEEP_TIMEOUT'), default, lo, hi)
+        return clamp_int(self.read_text(os.path.join(self.q2_dir, name)), default, lo, hi)
+
+    def mode_from_flags(self):
+        if self.has_flag('sleepstandby'):
+            return 'standby'
+        if self.has_flag('allowsuspend'):
+            return 'deep'
+        return 'none'
+
+    def mem_sleep_mode(self):
+        m = os.environ.get('Q2SLEEP_MODE') or self.read_text(os.path.join(self.q2_dir, 'sleepmode')) or 'deep'
+        m = m.strip().lower()
+        return m if m in ('deep', 's2idle') else 'deep'
+
+    # ---- process / signal / lock lifecycle --------------------------------------------------------
+
+    def _run(self, args, timeout=15, env=None):
+        return self._run_cmd(args, timeout=timeout, env=env)
+
+    def install_signals(self):
+        def _handler(signum, _frame):
+            # One signal is enough, and none may cut the restore short: the panel would stay dark.
+            if self.stop_requested or 'restore' in self.state:
+                return
+            self.stop_requested = True
+            raise SleepInterrupted('signal %d' % signum)
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            try:
+                self._old_sig[sig] = signal.signal(sig, _handler)
+            except (ValueError, OSError, RuntimeError):
+                pass
+
+    def restore_signals(self):
+        for sig, h in list(self._old_sig.items()):
+            try:
+                signal.signal(sig, h)
+            except Exception:
+                pass
+        self._old_sig = {}
+
+    def acquire_lock(self):
+        try:
+            os.makedirs(self.run_dir, exist_ok=True)
+        except OSError:
+            pass
+        try:
+            self.lock_fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+            fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            if self.lock_fd is not None:
+                try:
+                    os.close(self.lock_fd)
+                except OSError:
+                    pass
+                self.lock_fd = None
+            self.lock_error = str(e)
+            return False
+        # We hold the lock: no other live q2sleep instance exists, so any leftover ignore/wake flag is stale.
+        self.unlink_quiet(self.ignore_path)
+        self.ignore_active = False
+        self.unlink_quiet(self.wake_path)
+        return True
+
+    def release_lock(self):
+        if self.lock_fd is not None:
+            try:
+                fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self.lock_fd)
+            except OSError:
+                pass
+            self.lock_fd = None
+
+    def touch_ignore(self):
+        if not self.ignore_active:
+            return
+        try:
+            now = time.time()
+            os.utime(self.ignore_path, (now, now))
+        except OSError:
+            pass
+
+    def make_ignore(self):
+        os.makedirs(self.run_dir, exist_ok=True)
+        # q2buttons validates this PID and /proc/<pid>/cmdline, so the marker never expires while frozen in suspend.
+        self.write_bytes(self.ignore_path, ('%d\n' % os.getpid()).encode('ascii'))
+        self.ignore_active = True
+        self.touch_ignore()
+
+    def drop_ignore(self):
+        if self.ignore_active or os.path.exists(self.ignore_path):
+            self.unlink_quiet(self.ignore_path)
+        self.ignore_active = False
+
+    # ---- q2kmsd control socket / audio / buttons --------------------------------------------------
+
+    def kms_ctl(self, cmd, timeout=4.0, tries=3):
+        sp = self.p(KMS_SOCK)
+        if not os.path.exists(sp):
+            return False, 'no %s socket' % KMS_SOCK
+        last = 'no reply'
+        for attempt in range(max(1, tries)):
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                c.settimeout(timeout)
+                c.connect(sp)
+                c.sendall(cmd.encode('ascii') + b'\n')
+                data = b''
+                while len(data) < 256 and not data.endswith(b'\n'):
+                    chunk = c.recv(128)
+                    if not chunk:
+                        break
+                    data += chunk
+                r = data.decode('utf-8', 'replace').strip()
+                if r.startswith('OK'):
+                    return True, r
+                last = r or 'empty reply'
+            except (OSError, socket.timeout) as e:
+                last = str(e)
+            finally:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            if attempt + 1 < max(1, tries):
+                self.sleep(0.25)
+        return False, last
+
+    def user_env(self):
+        try:
+            pw = pwd.getpwnam('steamos')
+            uid, home = pw.pw_uid, pw.pw_dir
+        except KeyError:
+            uid, home = 1000, '/home/steamos'
+        return dict(os.environ, XDG_RUNTIME_DIR='/run/user/%d' % uid, HOME=home)
+
+    def as_user(self, args, timeout=6):
+        return self._run(['runuser', '-u', 'steamos', '--'] + args, timeout=timeout, env=self.user_env())
+
+    def mute_audio(self):
+        # Returns a token only if WE muted a previously-unmuted sink.  Never fails standby on audio errors.
+        if self.flag_on('sleepnomute'):
+            self.log('audio: left alone (sleepnomute flag/env)')
+            return None
+        if not os.path.exists(self.p('/usr/bin/pactl')):
+            return None
+        try:
+            rc, out, _ = self.as_user(['pactl', 'get-sink-mute', '@DEFAULT_SINK@'])
+            if rc != 0 or 'mute:' not in out.lower():
+                self.log('audio: get-sink-mute unavailable (rc=%d) - leaving audio as-is' % rc)
+                return None
+            if 'yes' in out.lower().split('mute:', 1)[1]:
+                self.log('audio: sink was already muted - leaving as-is (will not unmute on wake)')
+                return None
+            self.undo['muted'] = True   # before the change, see save_undo
+            self.save_undo()
+            rc, _, err = self.as_user(['pactl', 'set-sink-mute', '@DEFAULT_SINK@', '1'])
+            if rc == 0:
+                self.log('audio: muted default sink (will unmute on wake)')
+                return 'muted_by_us'
+            self.undo['muted'] = False
+            self.log('audio: set-sink-mute failed: %s' % err.strip()[:120])
+        except Exception as e:
+            self.log('audio: mute skipped (%s)' % e)
+        return None
+
+    def unmute_audio(self, token):
+        if token != 'muted_by_us':
+            return
+        try:
+            rc, _, err = self.as_user(['pactl', 'set-sink-mute', '@DEFAULT_SINK@', '0'])
+            self.log('audio: restore unmute rc=%d %s' % (rc, err.strip()[:120] if rc else ''))
+        except Exception as e:
+            self.log('audio: restore unmute exception: %s' % e)
+
+    def input_devices(self):
+        out = {}
+        name = None
+        try:
+            txt = self.read_bytes(self.p('/proc/bus/input/devices')).decode('utf-8', 'replace')
+        except OSError:
+            return out
+        for line in txt.splitlines():
+            if line.startswith('N: Name='):
+                name = line.split('=', 1)[1].strip().strip('"')
+            elif line.startswith('H: Handlers=') and name:
+                for h in line.split('=', 1)[1].split():
+                    if h.startswith('event') and (name in ('qpnp_pon', 'gpio-keys') or 'pon' in name):
+                        out[self.p('/dev/input/' + h)] = name
+        return out
+
+    def open_input_fds(self):
+        fds = {}
+        for path in self.input_devices():
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+                fds[fd] = path
+            except OSError as e:
+                self.log('button input %s open failed: %s' % (path, e))
+        return fds
+
+    def drain_fds(self, fds):
+        for fd in list(fds):
+            for _ in range(8):
+                try:
+                    b = os.read(fd, EV.size * 32)
+                    if len(b) < EV.size * 4:
+                        break
+                except OSError:
+                    break
+
+    def close_fds(self, fds):
+        for fd in list(fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fds.pop(fd, None)
+
+    # ---- Tier 1: standby with everything that draws power stopped (never enters kernel suspend) ----
+
+    # What standby changes is written to /run/q2sleep/restore.json before it is changed, so that `q2sleep recover`
+    # (ExecStopPost of systemd-suspend.service) can put it back if this process is killed.
+
+    def save_undo(self):
+        try:
+            os.makedirs(self.run_dir, exist_ok=True)
+            tmp = self.undo_path + '.tmp'
+            self.write_bytes(tmp, json.dumps(self.undo).encode('ascii'))
+            os.replace(tmp, self.undo_path)
+        except OSError as e:
+            self.log('restore.json: %s' % e)
+
+    def proc_info(self, pid):
+        """(comm, state, ppid, tty_nr, starttime, uid) of a process, or None."""
+        d = self.p('/proc/%d' % pid)
+        try:
+            txt = self.read_bytes(d + '/stat').decode('utf-8', 'replace')
+            f = txt[txt.rindex(')') + 2:].split()
+            uid = None
+            for line in self.read_bytes(d + '/status').decode('utf-8', 'replace').splitlines():
+                if line.startswith('Uid:'):
+                    uid = int(line.split()[1])
+            if uid is None:
+                return None
+            return txt[txt.index('(') + 1:txt.rindex(')')], f[0], int(f[1]), int(f[4]), int(f[19]), uid
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def freezable(self, pid, info, ancestors):
+        comm, state, _, tty, _, uid = info
+        if state in 'TtZX' or pid in ancestors or comm in KEEP_RUNNING:
+            return False
+        if uid != self.user_uid() and uid < FIRST_SUBUID:   # subuids: Android games in their containers
+            return False
+        major, minor = (tty >> 8) & 0xfff, (tty & 0xff) | ((tty >> 12) & 0xfff00)
+        if tty and not (major == 4 and minor < 64):         # somebody's SSH, serial or terminal window
+            return False
+        try:   # Meta's tracking has Android uids of its own, "system" = 1000 among them
+            return b'q2-island' not in self.read_bytes(self.p('/proc/%d/cgroup' % pid))
+        except OSError:
+            return False
+
+    def user_uid(self):
+        try:
+            return pwd.getpwnam('steamos').pw_uid
+        except KeyError:
+            return 1000
+
+    def freeze_apps(self):
+        """SIGSTOP Steam, SteamVR and the games.  Repeats until nothing new turns up (a process can fork meanwhile)."""
+        ancestors, pid = set(), os.getpid()
+        while pid > 1 and pid not in ancestors:
+            ancestors.add(pid)
+            info = self.proc_info(pid)
+            pid = info[2] if info else 0
+        for _ in range(8):
+            new, parents = [], []
+            for name in os.listdir(self.p('/proc')):
+                info = self.proc_info(int(name)) if name.isdigit() else None
+                if info and self.freezable(int(name), info, ancestors):
+                    new.append([int(name), info[4]])
+                    parents.append(info[2])
+            if not new:
+                break
+            for ppid in parents:   # runuser / su stop themselves when their child is stopped; they need waking too
+                info = self.proc_info(ppid)
+                if info and info[0] in ('runuser', 'su', 'sudo') and info[1] not in 'Tt' and [ppid, info[4]] not in self.undo['wrappers']:
+                    self.undo['wrappers'].append([ppid, info[4]])
+            self.undo['pids'] += new
+            self.save_undo()
+            for pid, _start in new:
+                try:
+                    self.kill_fn(pid, SIGSTOP)
+                except OSError:
+                    pass
+            self.sleep(0.05)
+        self.log('stopped %d processes (Steam, SteamVR, games)' % len(self.undo['pids']))
+
+    def thaw_apps(self):
+        for key in ('pids', 'wrappers'):
+            for pid, start in self.undo[key]:
+                info = self.proc_info(pid)
+                if info and info[4] == start:   # not a new process under an old number
+                    try:
+                        self.kill_fn(pid, SIGCONT)
+                    except OSError:
+                        pass
+
+    def set_knob(self, path, value):
+        old = self.read_text(path)
+        if old is None or old == value:
+            return False
+        self.undo['knobs'].append([path, old])
+        self.save_undo()
+        try:
+            self.write_bytes(path, (value + '\n').encode('ascii'))
+            return True
+        except OSError as e:
+            self.undo['knobs'].pop()
+            self.log('%s: %s' % (path, e))
+            return False
+
+    def drm_open(self):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(4.0)
+            c.connect(self.p(KMS_FD_SOCK))
+            _, fds, _, _ = socket.recv_fds(c, 256, 1)
+        if not fds:
+            raise OSError('q2kmsd gave no display')
+        return fds[0]
+
+    def planes_off(self):
+        """The picture and the panel off, for a q2kmsd without PAUSE.  /sys/class/backlight does nothing on this panel (the power
+        drawn is the same at 0 and 255): only switching the panel off makes it dark, and saves about 1.1 W of 3.4.
+        Only with the apps stopped: a frame of SteamVR's in between would fail."""
+        self.sleep(0.15)   # the last frame reaches the panel
+        fd = self.drm_open()
+        try:
+            save, off = [], []
+            for plane, pr in sorted(drm_planes(fd).items()):
+                if 'FB_ID' in pr and 'CRTC_ID' in pr and pr['CRTC_ID'][1]:
+                    save.append([plane, [list(pr[n]) for n in ('FB_ID', 'CRTC_ID', 'SRC_X', 'SRC_Y', 'SRC_W', 'SRC_H', 'CRTC_X', 'CRTC_Y',
+                                                               'CRTC_W', 'CRTC_H', 'zpos') if n in pr]])
+                    off.append([plane, [[pr['FB_ID'][0], 0], [pr['CRTC_ID'][0], 0]]])
+            if not save:
+                return
+            self.undo['planes'] = save
+            self.save_undo()
+            drm_atomic(fd, off)
+            self.log('picture off (%d planes)' % len(save), to_kmsg=True)
+            self.crtc_off(fd, dict((i, v) for i, v in save[0][1])[drm_planes(fd)[save[0][0]]['CRTC_ID'][0]])
+        finally:
+            os.close(fd)
+
+    def crtc_off(self, fd, crtc):
+        if os.path.exists(self.p('/opt/q3s/quest3')):   # one display per eye: switched off and on, the left one stayed black
+            self.log('the panels keep their power (Quest 3)', to_kmsg=True)
+            return
+        active = drm_props(fd, crtc, 0xcccccccc, {}).get('ACTIVE')
+        if active and active[1]:
+            self.undo['crtc'] = [crtc, active[0]]
+            self.save_undo()
+            drm_atomic(fd, [[crtc, [[active[0], 0]]]], modeset=True)
+            self.log('panel off', to_kmsg=True)
+
+    def crtc_used(self):
+        """The CRTC that shows the picture (asked before PAUSE, which takes the planes off it), or None."""
+        try:
+            fd = self.drm_open()
+            try:
+                return next((pr['CRTC_ID'][1] for _, pr in sorted(drm_planes(fd).items()) if 'CRTC_ID' in pr and pr['CRTC_ID'][1]), None)
+            finally:
+                os.close(fd)
+        except (OSError, AttributeError) as e:
+            self.log('panel: %s' % e)
+            return None
+
+    def panel_off(self, crtc):
+        """After PAUSE: q2kmsd took the picture away, but the panel is still on, glows and gets warm."""
+        try:
+            fd = self.drm_open()
+            try:
+                self.crtc_off(fd, crtc)
+            finally:
+                os.close(fd)
+        except (OSError, AttributeError) as e:
+            self.log('panel stays on: %s' % e, to_kmsg=True)
+
+    def planes_on(self):
+        def once(what, f):
+            for left in (4, 3, 2, 1, 0):
+                try:
+                    fd = self.drm_open()
+                    try:
+                        f(fd)
+                    finally:
+                        os.close(fd)
+                    self.log(what, to_kmsg=True)
+                    return
+                except OSError as e:
+                    self.log('%s: %s' % (what, e), to_kmsg=True)
+                    if left:
+                        self.sleep(0.3)
+        if self.undo['crtc']:
+            crtc, prop = self.undo['crtc']
+            once('panel on again', lambda fd: drm_atomic(fd, [[crtc, [[prop, 1]]]], modeset=True))
+        if self.undo['planes']:
+            once('picture on again', lambda fd: drm_atomic(fd, self.undo['planes']))
+
+    def backlight_off(self):
+        d = self.p('/sys/class/backlight')
+        try:
+            names = os.listdir(d)
+        except OSError:
+            return False
+        hit = False
+        for n in names:
+            hit = self.set_knob('%s/%s/brightness' % (d, n), '0') or hit
+        return hit
+
+    def gpu_idle(self):
+        # init keeps the GPU's clock, rail and bus always on for VR
+        k = self.p('/sys/class/kgsl/kgsl-3d0/')
+        for name, v in (('idle_timer', '80'), ('force_clk_on', '0'), ('force_bus_on', '0'), ('force_rail_on', '0')):
+            self.set_knob(k + name, v)
+
+    def cpu_idle(self):
+        # VR runs the processor at full speed all the time.  Not "powersave": tracking still needs a little.
+        d = self.p('/sys/devices/system/cpu/cpufreq')
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            return
+        for n in names:
+            g = '%s/%s/scaling_' % (d, n)
+            if self.read_text(g + 'governor') == 'performance' and 'schedutil' in (self.read_text(g + 'available_governors') or '').split():
+                self.set_knob(g + 'governor', 'schedutil')
+
+    def bus_idle(self):
+        d = self.p('/sys/class/devfreq')
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            return
+        for n in names:
+            low = n.lower()
+            if any(x in low for x in ('kgsl', 'gpu', '3d0')) or self.read_text('%s/%s/governor' % (d, n)) != 'performance':
+                continue
+            if 'powersave' in (self.read_text('%s/%s/available_governors' % (d, n)) or '').split():
+                self.set_knob('%s/%s/governor' % (d, n), 'powersave')
+
+    def stop_tracking(self):
+        self.undo['island'] = True
+        self.save_undo()
+        rc, _, err = self._run(['systemctl', 'stop', 'q2-island.service'], timeout=85)
+        self.log('tracking stopped (rc=%d %s)' % (rc, err.strip()[-160:]))
+        self.bus_idle()
+
+    def undo_all(self):
+        """Puts everything back.  Every step on its own: one that fails must not leave the screen dark or Steam stopped."""
+        def step(name, f):
+            try:
+                f()
+            except Exception as e:
+                self.log('restore: %s: %s' % (name, e))
+
+        def knobs(backlight):
+            for path, old in reversed(self.undo['knobs']):
+                if ('/backlight/' in path) == backlight:
+                    try:
+                        self.write_bytes(path, (old + '\n').encode('ascii'))
+                    except OSError as e:
+                        self.log('restore: %s: %s' % (path, e))
+
+        def panel():
+            ok, msg = self.kms_ctl('ON', timeout=4.0, tries=3)
+            self.log('panel on: ok=%s %s' % (ok, msg), to_kmsg=True)
+            if not ok:
+                self.log('WARNING: the panel did not come back; by hand: sudo /usr/bin/q2kms on')
+
+        def island():
+            self.unlink_quiet(self.p('/run/q2island.done'))   # q2island-wait does nothing while it exists
+            rc, _, err = self._run(['systemctl', 'start', '--no-block', 'q2-island.service'], timeout=15)
+            self.log('tracking started again (rc=%d %s)' % (rc, err.strip()[-160:]))
+        step('power settings', lambda: knobs(False))
+        if self.undo['planes'] or self.undo['crtc']:
+            step('picture', self.planes_on)   # before SteamVR draws again
+        step('apps', self.thaw_apps)
+        if self.undo['kms']:
+            if self.undo['pids']:
+                step('settle', lambda: self.sleep(0.3))   # SteamVR draws a fresh picture before the panel shows one
+            step('panel', panel)
+        step('backlight', lambda: knobs(True))
+        if self.undo['muted']:
+            step('audio', lambda: self.unmute_audio('muted_by_us'))
+        if self.undo['island']:
+            step('tracking', island)
+        self.undo = new_undo()
+        self.unlink_quiet(self.undo_path)
+
+    def recover(self):
+        """After a q2sleep that was killed: put back what its restore.json says.  The caller holds the lock."""
+        try:
+            left = json.loads(self.read_bytes(self.undo_path).decode('ascii'))
+        except (OSError, ValueError):
+            return False
+        self.undo = dict(new_undo(), **left)
+        self.set_state('recover-restore')   # signals are ignored from here on
+        self.log('the last standby did not end cleanly - restoring', to_kmsg=True)
+        self.undo_all()
+        self.set_state('idle')
+        return True
+
+    # Proximity sensor.  Only while Meta's tracking runs: the first program to open the device makes the kernel read the
+    # calibration, once per boot, and only the tracking set-up can answer that.
+    def open_prox(self):
+        rc, _, _ = self._run(['systemctl', 'is-active', '--quiet', 'q2-island.service'], timeout=10)
+        if rc != 0 or not os.path.exists(self.p('/run/q2island.done')):
+            return None
+        try:
+            return os.open(self.p(PROX_DEV), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError as e:
+            self.log('proximity sensor: %s' % e)
+            return None
+
+    def read_prox(self, fd):
+        """The newest state in the queue: True = worn, False = not worn, None = nothing new.  OSError when the device is gone."""
+        worn = None
+        for _ in range(64):
+            try:
+                data = os.read(fd, 256)
+            except BlockingIOError:
+                break
+            if not data:
+                raise OSError(errno.ENODEV, 'closed')
+            v = parse_prox(data)
+            if v is not None:
+                worn = v
+        return worn
+
+    def battery(self):
+        """(percent or None, runs on battery)"""
+        b = self.p('/sys/class/power_supply/')
+        cap = self.read_text(b + 'bq27z561-0/capacity') or self.read_text(b + 'battery/capacity') or ''
+        return int(cap) if cap.isdigit() else None, self.read_text(b + 'battery/status') == 'Discharging'
+
+    def pressed(self, fds, ready):
+        """Name of a button that went down, or None."""
+        for fd in ready:
+            try:
+                data = os.read(fd, EV.size * 64)
+            except BlockingIOError:
+                continue
+            except OSError:
+                self.log('button input %s is gone' % fds.pop(fd, fd))
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                continue
+            for off in range(0, len(data) - EV.size + 1, EV.size):
+                _, _, typ, code, val = EV.unpack_from(data, off)
+                if typ == EV_KEY and val == 1 and code in BUTTONS:
+                    return BUTTONS[code]
+        return None
+
+    def wait_for_wake(self, in_fds, prox_fd):
+        """Sleeps until something wakes the headset.  Returns (reason, power off)."""
+        timeout_s = self.flag_int('sleeptimeout', 0, 0, 86400)
+        track_s = self.flag_int('sleeptracking', 0, 0, 86400)
+        off_s = self.flag_int('sleepoff', 0, 0, 168) * 3600
+        t0 = self.mono()
+        next_bat, low, on_battery_since, bare = t0 + 30, 0, None, False
+        try:
+            while True:
+                t = self.mono() - t0
+                if os.path.exists(self.wake_path):
+                    self.unlink_quiet(self.wake_path)
+                    return 'wake file', False
+                if timeout_s and t >= max(15, timeout_s):
+                    return 'timeout after %d s' % t, False
+                if track_s and t >= track_s and not self.undo['island']:
+                    if prox_fd is not None:   # held open it would keep the tracking chip powered
+                        os.close(prox_fd)
+                        prox_fd = None
+                    rc, _, _ = self._run(['systemctl', 'is-active', '--quiet', 'q2-island.service'], timeout=10)
+                    if rc == 0:
+                        self.stop_tracking()
+                    else:
+                        track_s = 0
+                if self.mono() >= next_bat:
+                    next_bat = self.mono() + 30
+                    cap, discharging = self.battery()
+                    low = low + 1 if discharging and cap is not None and cap <= LOW_BATTERY else 0
+                    if low >= 2:
+                        return 'battery at %d %%' % cap, True
+                    if not discharging:
+                        on_battery_since = None
+                    elif on_battery_since is None:
+                        on_battery_since = self.mono()
+                    elif off_s and self.mono() - on_battery_since >= off_s:
+                        return 'asleep on battery for %d h' % (off_s // 3600), True
+                try:
+                    r, _, _ = self.select_fn(list(in_fds) + ([prox_fd] if prox_fd is not None else []), [], [], 1.0)
+                except InterruptedError:
+                    continue
+                if prox_fd in r:
+                    r.remove(prox_fd)
+                    try:
+                        worn = self.read_prox(prox_fd)
+                    except OSError as e:
+                        self.log('proximity sensor: %s' % e)
+                        os.close(prox_fd)
+                        prox_fd, worn = None, None
+                    # Only putting it on counts, not a sensor that was covered all along (in a case, say).
+                    if worn is False:
+                        bare = True
+                    elif worn and bare:
+                        return 'put on', False
+                b = self.pressed(in_fds, r)
+                if b and self.mono() - t0 >= 1.0:
+                    return 'button ' + b, False
+        finally:
+            if prox_fd is not None:
+                try:
+                    os.close(prox_fd)
+                except OSError:
+                    pass
+
+    def run_standby(self):
+        reason, rc_final, power_off, in_fds = 'completed', 0, False, {}
+        self.set_state('standby-enter')
+        self.undo = new_undo()
+        self.log('going to standby', to_kmsg=True)
+        try:
+            self.make_ignore()
+            in_fds = self.open_input_fds()
+            if not in_fds:
+                raise PreflightError('no power or volume button to wake it with')
+            # The marks are made before the change: a signal in between then undoes a little too much, never too little.
+            self.undo['kms'] = True
+            self.save_undo()
+            crtc = self.crtc_used()
+            ok, msg = self.kms_ctl('PAUSE', timeout=4.0, tries=3)
+            self.kms_blanked = ok
+            dark = self.backlight_off()
+            if not ok and not dark:
+                raise PreflightError('the screen cannot be switched off (%s)' % msg)
+            self.log('screen off: planes %s, backlight %s' % (msg if ok else 'still on (%s)' % msg, 'off' if dark else 'not there'),
+                     to_kmsg=True)
+            if not ok and 'usage' in msg:
+                self.undo['kms'] = False   # an older q2kmsd, which cannot do it: planes_off below
+                self.save_undo()
+            self.audio_token = self.mute_audio()
+            if self.flag_on('sleepnofreeze'):
+                self.log('apps keep running (sleepnofreeze)')
+            else:
+                self.freeze_apps()
+                if not self.undo['kms']:
+                    try:
+                        self.planes_off()
+                    except (OSError, AttributeError) as e:
+                        self.log('picture stays on: %s' % e, to_kmsg=True)
+                self.gpu_idle()
+                self.cpu_idle()
+            if ok and crtc:
+                self.panel_off(crtc)
+            prox_fd = self.open_prox() if self.flag_on('sleepprox') else None
+            self.drain_fds(in_fds)
+            self.set_state('standby')
+            reason, power_off = self.wait_for_wake(in_fds, prox_fd)
+        except SleepInterrupted:
+            reason = 'signal'
+        except PreflightError as e:
+            reason, rc_final = 'refused: %s' % e, 1
+        except Exception as e:
+            reason, rc_final = 'error: %s' % e, 1
+            self.log('standby exception: %s\n%s' % (e, traceback.format_exc()))
+        finally:
+            self.set_state('standby-restore')   # signals are ignored from here on
+            self.log('waking: %s' % reason, to_kmsg=True)
+            self.undo_all()
+            self.kms_blanked, self.audio_token = False, None
+            self.close_fds(in_fds)
+            # q2buttons goes on ignoring the buttons for a second: the press that woke it must not do anything else.
+            self.touch_ignore()
+            self.sleep(1.0)
+            self.drop_ignore()
+            self.set_state('idle')
+            self.log('standby finished (%s, rc=%d)' % (reason, rc_final), to_kmsg=True)
+        if power_off:
+            # Not `systemctl poweroff`: logind refuses that while the suspend job (this process) runs.
+            rc, _, err = self._run(['systemctl', '--no-block', '--job-mode=replace-irreversibly', 'start', 'poweroff.target'], timeout=15)
+            self.log('power off: rc=%d %s' % (rc, err.strip()[:160]), to_kmsg=True)
+        return rc_final
+
+    def run_watch(self):
+        """q2-autosleep.service: sleep /var/lib/q2/autosleep seconds after the headset was taken off."""
+        fd, worn, seen, since = None, None, False, 0.0
+        while True:
+            after = self.flag_int('autosleep', 0, 0, 86400)
+            if not after:
+                return 0
+            if (self.read_text(self.state_path) or 'idle') != 'idle':   # asleep: hold nothing open, count from the wake-up
+                if fd is not None:
+                    os.close(fd)
+                    fd = None
+                since = self.mono()
+                self.sleep(2.0)
+                continue
+            if fd is None:
+                fd = self.open_prox()
+                if fd is None:
+                    self.sleep(10.0)
+                    continue
+            r, _, _ = self.select_fn([fd], [], [], 2.0)
+            if r:
+                try:
+                    v = self.read_prox(fd)
+                except OSError as e:
+                    self.log('proximity sensor: %s' % e)
+                    os.close(fd)
+                    fd = None
+                    self.sleep(10.0)
+                    continue
+                if v is None:
+                    self.sleep(0.5)
+                elif v != worn:
+                    worn, since, seen = v, self.mono(), seen or v
+                    self.log('headset %s' % ('put on' if v else 'taken off'))
+            # Not before it was seen on a head once: a sensor that never reports that must not put the headset to sleep.
+            if seen and worn is False and self.mono() - since >= max(5, after):
+                self.log('taken off %d s ago - going to sleep' % (self.mono() - since))
+                since = self.mono()
+                rc, _, err = self._run(['systemctl', 'suspend', '-i'], timeout=30)
+                if rc != 0:
+                    self.log('systemctl suspend: rc=%d %s' % (rc, err.strip()[:160]))
+                self.sleep(3.0)
+
+    # ---- RTC self-wake alarm (sysfs wakealarm + /dev/rtc0 ioctl fallback) --------------------------
+
+    def rtc_arm_sysfs(self, delta_s):
+        wa = self.p('/sys/class/rtc/rtc0/wakealarm')
+        if not os.path.exists(wa):
+            return False
+        # Write 0 first: wakealarm_store returns -EBUSY for a new time if an alarm is already enabled.
+        self.write_bytes(wa, b'0\n')
+        # "+N" is relative to RTC's own hardware clock (immune to system wall-clock offset).
+        self.write_bytes(wa, ('+%d\n' % int(delta_s)).encode('ascii'))
+        rb = self.read_text(wa) or ''
+        if rb.isdigit() and int(rb) > 0:
+            self.log('RTC wakealarm armed via sysfs for +%d s (wakealarm=%s)' % (delta_s, rb))
+            return True
+        raise PreflightError('sysfs wakealarm read-back not enabled: %r' % rb)
+
+    def rtc_arm_ioctl(self, delta_s):
+        dev = self.p('/dev/rtc0')
+        if not os.path.exists(dev):
+            return False
+        fd = os.open(dev, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            tbuf = bytearray(36)
+            self.ioctl_fn(fd, RTC_RD_TIME, tbuf, True)
+            now_vals = struct.unpack(RTC_TIME_FMT, bytes(tbuf))
+            target = rtc_time_to_epoch(now_vals) + int(delta_s)
+            abuf = bytearray(pack_wkalrm(1, target))
+            self.ioctl_fn(fd, RTC_WKALM_SET, abuf, True)
+            rbuf = bytearray(40)
+            self.ioctl_fn(fd, RTC_WKALM_RD, rbuf, True)
+            fields = struct.unpack(RTC_WKALRM_FMT, bytes(rbuf))
+            if fields[0] == 1 and rtc_time_to_epoch(fields[2:]) == target:
+                self.log('RTC wakealarm armed via /dev/rtc0 ioctl for +%d s (verified)' % delta_s)
+                return True
+            raise PreflightError('RTC_WKALM_RD verification failed (enabled=%d)' % fields[0])
+        finally:
+            os.close(fd)
+
+    def arm_rtc(self, delta_s):
+        try:
+            if self.rtc_arm_sysfs(delta_s):
+                return True
+        except (OSError, PreflightError) as e:
+            self.log('RTC sysfs wakealarm arm failed (%s) - trying /dev/rtc0 ioctl fallback' % e)
+        try:
+            if self.rtc_arm_ioctl(delta_s):
+                return True
+        except (OSError, PreflightError) as e:
+            self.log('RTC ioctl wakealarm arm failed: %s' % e)
+        raise PreflightError('could not arm and verify an RTC self-wake alarm; refusing deep suspend without self-wake')
+
+    def disarm_rtc(self):
+        errors = []
+        wa = self.p('/sys/class/rtc/rtc0/wakealarm')
+        if os.path.exists(wa):
+            try:
+                self.write_bytes(wa, b'0\n')
+                rb = self.read_text(wa) or ''
+                if rb == '' or not rb.isdigit():
+                    self.log('RTC wakealarm disarmed via sysfs')
+                    return True
+            except OSError as e:
+                errors.append(str(e))
+        dev = self.p('/dev/rtc0')
+        if os.path.exists(dev):
+            try:
+                fd = os.open(dev, os.O_RDWR | os.O_CLOEXEC)
+                try:
+                    tbuf = bytearray(36)
+                    self.ioctl_fn(fd, RTC_RD_TIME, tbuf, True)
+                    now = rtc_time_to_epoch(struct.unpack(RTC_TIME_FMT, bytes(tbuf)))
+                    abuf = bytearray(pack_wkalrm(0, now + 300))
+                    self.ioctl_fn(fd, RTC_WKALM_SET, abuf, True)
+                finally:
+                    os.close(fd)
+                self.log('RTC wakealarm disarmed via /dev/rtc0 ioctl')
+                return True
+            except OSError as e:
+                errors.append(str(e))
+        self.log('WARNING: RTC wakealarm disarm failed (%s) - alarm was one-shot and harmless' % '; '.join(errors))
+        return False
+
+    # ---- preflight diagnostics / blockers ---------------------------------------------------------
+
+    def read_suspend_stats(self):
+        d = self.p('/sys/power/suspend_stats')
+        out = {}
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            return out
+        for n in names:
+            v = self.read_text(os.path.join(d, n))
+            if v is not None and '\n' not in v and len(v) < 120:
+                out[n] = v
+        return out
+
+    def log_power_state_snapshot(self, label):
+        wl = self.read_text(self.p('/sys/power/wake_lock'))
+        wc = self.read_text(self.p('/sys/power/wakeup_count'))
+        self.log('%s: wake_lock=%r wakeup_count=%r' % (label, (wl or '')[:200], wc))
+
+    def ttyhs_holders(self):
+        # Return list of (pid, comm, tty_path) holding a non-console /dev/ttyHS* open.
+        holders = []
+        proc = self.p('/proc')
+        try:
+            pids = [d for d in os.listdir(proc) if d.isdigit()]
+        except OSError:
+            return holders
+        for pid_s in pids:
+            fdd = os.path.join(proc, pid_s, 'fd')
+            try:
+                fds = os.listdir(fdd)
+            except OSError:
+                continue
+            for f in fds:
+                try:
+                    tgt = os.readlink(os.path.join(fdd, f))
+                except OSError:
+                    continue
+                if tgt.startswith('/dev/ttyHS') and tgt[len('/dev/ttyHS'):].isdigit():
+                    try:
+                        comm = self.read_text(os.path.join(proc, pid_s, 'comm')) or ''
+                    except Exception:
+                        comm = ''
+                    holders.append((int(pid_s), comm, tgt))
+                    break
+        return holders
+
+    def handle_bt_preflight(self):
+        holders = self.ttyhs_holders()
+        if not holders:
+            return False
+        if not self.flag_on('sleepbt_off'):
+            raise PreflightError(
+                'non-console UART open (%s): qcom_geni_serial_sys_suspend_noirq returns -EBUSY when a ttyHS port is open, '
+                'so deep suspend would abort at suspend_noirq.  Cleanest fix: touch /var/lib/q2/nobt and reboot into the '
+                'RAM-only deep test (BT never opens ttyHS0).  Or touch /var/lib/q2/sleepbt_off to let q2sleep detach '
+                'q2btattach for this test and re-attach it on resume.' % holders)
+        self.log('sleepbt_off: releasing ttyHS* from %s (stopping bluetooth.service, SIGTERM q2btattach)' % holders)
+        self._run(['systemctl', 'stop', 'bluetooth.service'], timeout=15)
+        pids = sorted(set(h[0] for h in holders))
+        for pid in pids:
+            if pid == os.getpid():
+                continue
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        t0 = self.mono()
+        while self.ttyhs_holders() and self.mono() - t0 < 5.0:
+            self.sleep(0.25)
+        rem = self.ttyhs_holders()
+        for pid, _, _ in rem:
+            if pid == os.getpid():
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        t0 = self.mono()
+        while self.ttyhs_holders() and self.mono() - t0 < 3.0:
+            self.sleep(0.25)
+        rem = self.ttyhs_holders()
+        if rem:
+            raise PreflightError('ttyHS* still held open after sleepbt_off attempts: %s' % rem)
+        self.log('ttyHS* released cleanly')
+        return True
+
+    def stop_island_for_deep(self):
+        rc, _, _ = self._run(['systemctl', 'is-active', '--quiet', 'q2-island.service'], timeout=10)
+        if rc != 0:
+            self.log('q2-island.service is not active - no island stop needed')
+            return False
+        self.set_state('stopping-island')
+        self.log('stopping q2-island.service cleanly (closes SyncBoss streams, disarms MCU prox, unmounts read-only island)')
+        rc, out, err = self._run(['systemctl', 'stop', 'q2-island.service'], timeout=85)
+        self.log('q2-island.service stop rc=%d %s %s' % (rc, (out or '').strip()[-200:], (err or '').strip()[-200:]))
+        self.sleep(1.0)
+        return True
+
+    # ---- prox wake (optional, /var/lib/q2/sleepprox) -----------------------------------------------
+
+    def find_persist_part(self):
+        pd = self.p('/dev/disk/by-partlabel/persist')
+        if os.path.exists(pd):
+            return os.path.realpath(pd)
+        sysblk = self.p('/sys/class/block')
+        try:
+            for name in sorted(os.listdir(sysblk)):
+                txt = self.read_text(os.path.join(sysblk, name, 'uevent')) or ''
+                if 'PARTNAME=persist\n' in txt + '\n':
+                    return self.p('/dev/' + name)
+        except OSError:
+            pass
+        return None
+
+    def read_prox_cal_readonly(self):
+        """Read the 4 PROX_PS_* files from persist via losetup -r + ext4 ro,noload; unmount and detach loop at once."""
+        part = self.find_persist_part()
+        if not part:
+            raise RuntimeError('persist block device not found (/dev/disk/by-partlabel/persist)')
+        rc, out, err = self._run(['losetup', '-r', '-f', '--show', part], timeout=15)
+        loop_dev = (out or '').strip().splitlines()[-1].strip() if (out or '').strip() else ''
+        if rc != 0 or not loop_dev.startswith('/dev/loop'):
+            raise RuntimeError('losetup -r failed for persist: rc=%d %s' % (rc, (err or '').strip()[:160]))
+        mp = os.path.join(self.run_dir, 'persist')
+        mounted = False
+        cal = {}
+        try:
+            os.makedirs(mp, exist_ok=True)
+            rc, _, err = self._run(['mount', '-t', 'ext4', '-o', 'ro,noload', loop_dev, mp], timeout=20)
+            if rc != 0:
+                raise RuntimeError('read-only ro,noload mount of persist failed: rc=%d %s' % (rc, (err or '').strip()[:160]))
+            mounted = True
+            for name in PROX_FW_NAMES:
+                fp = os.path.join(mp, name)
+                if os.path.islink(fp):
+                    tgt = os.readlink(fp)
+                    if not tgt.startswith('/'):
+                        fp = os.path.normpath(os.path.join(mp, tgt))
+                    else:
+                        raise RuntimeError('%s on persist is an absolute symlink (%s) - refusing' % (name, tgt))
+                raw = self.read_bytes(fp)
+                v = parse_cal_bytes(raw)
+                # Serve canonical decimal ASCII bytes (<16 B), what kernel kstrtou32 expects
+                cal[name] = str(v).encode('ascii')
+            self.log('prox cal read from persist (read-only loop, unmounted immediately): %s' %
+                     ', '.join('%s=%s' % (k, cal[k].decode('ascii')) for k in PROX_FW_NAMES))
+        finally:
+            if mounted:
+                rc1, _, _ = self._run(['umount', mp], timeout=15)
+                if rc1 != 0:
+                    self.sleep(0.5)
+                    rc2, _, _ = self._run(['umount', mp], timeout=15)
+                    if rc2 != 0:
+                        self.log('WARNING: persist umount retry failed (loop left attached, never written)')
+            rc_d1, _, _ = self._run(['losetup', '-d', loop_dev], timeout=10)
+            if rc_d1 != 0:
+                self.sleep(0.3)
+                self._run(['losetup', '-d', loop_dev], timeout=10)
+            try:
+                os.rmdir(mp)
+            except OSError:
+                pass
+        return cal
+
+    def serve_firmware_once(self, fw_root, cal, served):
+        """One pass over /sys/class/firmware/* serving ONLY the 4 PROX_PS_* names; refusing everything else with -1."""
+        try:
+            entries = sorted(os.listdir(fw_root))
+        except OSError:
+            return 0
+        n = 0
+        for d in entries:
+            if d == 'timeout' or d in served:
+                continue
+            ddir = os.path.join(fw_root, d)
+            lp = os.path.join(ddir, 'loading')
+            if not os.path.isfile(lp):
+                continue
+            name = d.replace('!', '/')
+            try:
+                if name in cal:
+                    self.write_bytes(lp, b'1\n')
+                    self.write_bytes(os.path.join(ddir, 'data'), cal[name])
+                    self.write_bytes(lp, b'0\n')
+                    self.log('prox firmware served %s (%d bytes)' % (name, len(cal[name])))
+                else:
+                    # Refuse fast so no unrelated requester stalls on a 30 s timeout; never uploads an image.
+                    self.write_bytes(lp, b'-1\n')
+                    self.log('prox firmware window refused non-prox request %s (-1)' % name)
+                served.add(d)
+                n += 1
+            except OSError as e:
+                self.log('prox firmware handling error on %s: %s' % (name, e))
+                served.add(d)
+        return n
+
+    def open_prox_powerstate(self, cal):
+        """Open /dev/syncboss_powerstate0 while serving cal over /sys/class/firmware; return open fd (kept open)."""
+        fw_root = self.p('/sys/class/firmware')
+        fw_timeout = os.path.join(fw_root, 'timeout')
+        old_fwt = self.read_text(fw_timeout)
+        if old_fwt is not None:
+            try:
+                self.write_bytes(fw_timeout, b'30\n')
+            except OSError:
+                pass
+        stop_open = {}
+        open_done = threading.Event()
+
+        def _opener():
+            try:
+                fd = os.open(self.p(PROX_DEV), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+                stop_open['fd'] = fd
+                if stop_open.get('abandon'):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    stop_open.pop('fd', None)
+            except Exception as e:
+                stop_open['err'] = e
+            finally:
+                open_done.set()
+
+        th = threading.Thread(target=_opener, name='q2sleep-prox-open', daemon=True)
+        th.start()
+        served = set()
+        deadline = self.mono() + 35.0
+        try:
+            while not open_done.is_set() and self.mono() < deadline:
+                self.serve_firmware_once(fw_root, cal, served)
+                if open_done.is_set():
+                    break
+                self.sleep(0.02)
+            th.join(timeout=5.0)
+        finally:
+            if old_fwt is not None:
+                try:
+                    self.write_bytes(fw_timeout, (old_fwt + '\n').encode('ascii'))
+                except OSError:
+                    pass
+            if not open_done.is_set():
+                stop_open['abandon'] = True
+        if 'fd' not in stop_open:
+            raise RuntimeError('opening %s failed or timed out: %s' % (PROX_DEV, stop_open.get('err', 'timeout')))
+        fd = stop_open['fd']
+        # With streaming_client_count == 0 after open(), syncboss_suspend/resume are no-ops and only our fd keeps
+        # mcu_client_count >= 1 (regulators on, MCU asleep with prox armed).  Drain initial powerstate_last_evt.
+        try:
+            b = os.read(fd, 4096)
+            self.log('powerstate0 initial fifo read: %d bytes (kept open across suspend)' % len(b))
+        except OSError:
+            pass
+        self.log('prox wake armed: holding /dev/syncboss_powerstate0 fd %d open (uncover then cover prox to test)' % fd,
+                 to_kmsg=True)
+        return fd
+
+    def setup_prox_wake(self):
+        try:
+            cal = self.read_prox_cal_readonly()
+        except Exception as e:
+            self.log('prox cal unavailable (%s) - NOT opening powerstate0 (protects sticky prox_cal_read_attempted); '
+                     'continuing deep with power-button + RTC wake' % e)
+            return None
+        try:
+            return self.open_prox_powerstate(cal)
+        except Exception as e:
+            self.log('prox powerstate0 open failed (%s) - continuing deep with power-button + RTC wake' % e)
+            return None
+
+    # ---- Tier 2: experimental deep (mem) suspend --------------------------------------------------
+
+    def run_deep(self):
+        reason = 'completed'
+        rc_final = 0
+        rtc_armed = False
+        prox_fd = None
+        island_stopped_by_us = False
+        bt_stopped = False
+        cfg_dropin = self.p('/run/systemd/sleep.conf.d/zz-q2sleep.conf')
+        cfg_written = False
+        orig_mem_sleep_current = None
+        rtc_timeout = self.flag_int('sleeptimeout', 120, 20, 1800)
+        mode = self.mem_sleep_mode()
+
+        self.set_state('deep-preflight')
+        self.log('deep test starting (EXPERIMENTAL / UNVERIFIED ON HARDWARE): MemorySleepMode=%s, RTC self-wake=%ds' %
+                 (mode, rtc_timeout), to_kmsg=True)
+        try:
+            # 1. Kernel support checks before touching island or audio
+            st = self.read_text(self.p('/sys/power/state'))
+            # state_show brackets the currently selected label, e.g. "s2idle [mem]"; strip brackets before token match.
+            if not st or 'mem' not in [t.strip('[]') for t in st.split()]:
+                raise PreflightError('/sys/power/state does not offer mem (%r)' % st)
+            ms = self.read_text(self.p('/sys/power/mem_sleep'))
+            if ms is None:
+                raise PreflightError('/sys/power/mem_sleep missing (kernel suspend mode selector unavailable)')
+            labels = [t.strip('[]') for t in ms.split()]
+            if mode not in labels:
+                raise PreflightError('/sys/power/mem_sleep does not offer %s (%r)' % (mode, ms))
+            for t in ms.split():
+                if t.startswith('[') and t.endswith(']'):
+                    orig_mem_sleep_current = t.strip('[]')
+            ss = self.p(SYSTEMD_SLEEP)
+            if not os.path.exists(ss):
+                raise PreflightError('%s missing on rootfs' % SYSTEMD_SLEEP)
+            autosleep = self.read_text(self.p('/sys/power/autosleep'))
+            if autosleep and autosleep != 'off':
+                raise PreflightError('/sys/power/autosleep is %r (expected off)' % autosleep)
+            rct, _, _ = self._run(['systemctl', 'is-active', '--quiet', 'q2-testguard.service'], timeout=10)
+            if rct == 0:
+                raise PreflightError('q2-testguard.service is active (q2_test=1): refusing deep suspend so its 90 s '
+                                     'D-state watchdog cannot sysrq-reboot during/after suspend')
+            bt_stopped = self.handle_bt_preflight()
+
+            # 2. Set mem_sleep mode + runtime sleep.conf drop-in (overrides q2-nosuspend.conf AllowSuspend=no for
+            #    systemd-sleep; lives in /run tmpfs and is removed in finally).
+            ms_path = self.p('/sys/power/mem_sleep')
+            if os.path.exists(ms_path):
+                self.write_bytes(ms_path, (mode + '\n').encode('ascii'))
+                after_ms = self.read_text(ms_path) or ''
+                if ('[' + mode + ']') not in after_ms.split():
+                    raise PreflightError('failed to select %s in /sys/power/mem_sleep (now %r)' % (mode, after_ms))
+            os.makedirs(os.path.dirname(cfg_dropin), exist_ok=True)
+            conf = ('[Sleep]\nAllowSuspend=yes\nAllowHibernation=no\nAllowSuspendThenHibernate=no\n'
+                    'AllowHybridSleep=no\nSuspendState=mem\nMemorySleepMode=%s\n' % mode).encode('ascii')
+            self.write_bytes(cfg_dropin, conf)
+            cfg_written = True
+
+            # 3. Baseline diagnostics & RTC self-wake timer (mandatory before we commit to suspending)
+            self.log_power_state_snapshot('pre-deep (before island stop)')
+            lpm_sd = self.read_text(self.p('/sys/module/lpm_levels/parameters/sleep_disabled'))
+            self.log('/sys/module/lpm_levels/parameters/sleep_disabled=%r (CPU-idle gate only; left unchanged)' % lpm_sd)
+            self.stats_before = self.read_suspend_stats()
+            self.log('suspend_stats before: %s' % json.dumps(self.stats_before, sort_keys=True))
+            self.arm_rtc(rtc_timeout)
+            rtc_armed = True
+            self.make_ignore()
+
+            # 4. Cleanly stop tracking island (closes SyncBoss streams so syncboss_suspend is a no-op, MCU powers down)
+            island_stopped_by_us = self.stop_island_for_deep()
+            self.log_power_state_snapshot('pre-deep (after island stop)')
+
+            # 5. Optional proximity wake fd (held open across suspend so MCU stays powered with prox armed)
+            if self.flag_on('sleepprox'):
+                prox_fd = self.setup_prox_wake()
+            else:
+                self.log('prox wake not requested (no sleepprox flag) - MCU left off; power button + RTC alarm wake')
+
+            # 6. Flush logs to disk, then enter real kernel suspend via systemd-sleep
+            self._run(['sync'], timeout=20)
+            self.set_state('deep-suspending')
+            self.log('entering systemd-sleep suspend now (RTC self-wake at +%d s if not woken sooner)' % rtc_timeout,
+                     to_kmsg=True)
+            rc, out, err = self._run([ss, 'suspend'], timeout=max(600, rtc_timeout * 3))
+            self.kmsg('q2sleep: systemd-sleep returned rc=%d' % rc)
+            self.log('systemd-sleep returned rc=%d\nstdout:\n%s\nstderr:\n%s' % (rc, out, err), to_kmsg=True)
+            self.set_state('resuming')
+            reason = 'systemd-sleep rc=%d' % rc
+            if rc != 0:
+                rc_final = rc if rc > 0 and rc < 128 else 1
+
+            stats_after = self.read_suspend_stats()
+            self.log('suspend_stats after: %s' % json.dumps(stats_after, sort_keys=True))
+            # Dump relevant kernel log lines to a file so an untethered test is fully diagnosable afterwards.
+            drc, dout, _ = self._run(['dmesg'], timeout=10)
+            if drc == 0 and dout:
+                lines = dout.splitlines()[-4000:]
+                pm_lines = [l for l in lines if any(k in l.lower() for k in (
+                    'q2sleep', 'pm:', 'suspend', 'resume', 'wakeup', 'wake', 'syncboss', 'sde', 'psci', 'failed', 'rtc'))]
+                try:
+                    out_p = self.p('/var/log/q2/sleep-dmesg.txt')
+                    self.write_bytes(out_p, ('\n'.join(pm_lines[-600:]) + '\n').encode('utf-8', 'replace'))
+                    self.log('kernel PM/wake log lines written to /var/log/q2/sleep-dmesg.txt (%d lines)' % len(pm_lines[-600:]))
+                except OSError as e:
+                    self.log('could not write sleep-dmesg.txt: %s' % e)
+        except SleepInterrupted:
+            reason = 'interrupted by signal'
+            self.log('deep interrupted by signal before/during sleep call')
+        except PreflightError as e:
+            reason = 'preflight refused: %s' % e
+            rc_final = 2
+            self.log('DEEP REFUSED (nothing suspended): %s' % reason, to_kmsg=True)
+        except Exception as e:
+            reason = 'exception: %s' % e
+            rc_final = 1
+            self.log('deep exception: %s\n%s' % (e, traceback.format_exc()), to_kmsg=True)
+        finally:
+            # Every restore step is independent so no single failure can strand screen, alarm, prox or island.
+            self.set_state('deep-restore')
+            try:
+                if rtc_armed:
+                    self.disarm_rtc()
+            except Exception as e:
+                self.log('RTC disarm exception: %s' % e)
+            try:
+                if prox_fd is not None:
+                    try:
+                        os.set_blocking(prox_fd, False)
+                        data = os.read(prox_fd, 4096)
+                        self.log('powerstate0 post-resume fifo read: %d bytes' % len(data))
+                    except OSError:
+                        pass
+                    os.close(prox_fd)
+                    prox_fd = None
+                    self.log('closed powerstate0 fd (prox disabled, MCU power-down vote released before island restart)',
+                             to_kmsg=True)
+            except Exception as e:
+                self.log('prox fd close exception: %s' % e)
+            try:
+                if orig_mem_sleep_current and orig_mem_sleep_current != mode:
+                    ms_path = self.p('/sys/power/mem_sleep')
+                    if os.path.exists(ms_path):
+                        self.write_bytes(ms_path, (orig_mem_sleep_current + '\n').encode('ascii'))
+                        self.log('restored /sys/power/mem_sleep to %s' % orig_mem_sleep_current)
+            except Exception as e:
+                self.log('mem_sleep restore exception: %s' % e)
+            try:
+                if cfg_written:
+                    self.unlink_quiet(cfg_dropin)
+                    try:
+                        os.rmdir(os.path.dirname(cfg_dropin))
+                    except OSError:
+                        pass
+                    self.log('removed runtime sleep.conf drop-in')
+            except Exception as e:
+                self.log('runtime drop-in cleanup exception: %s' % e)
+            try:
+                if bt_stopped:
+                    self.sleep(1.0)
+                    btatt = self.p('/usr/bin/q2btattach')
+                    if os.path.exists(btatt) and os.path.exists(self.p('/dev/ttyHS0')) and not self.ttyhs_holders():
+                        if not self.flag_on('nobt'):
+                            out_f = open(self.log_path, 'a')
+                            try:
+                                self.popen_fn([btatt, '/dev/ttyHS0', '8'], stdout=out_f, stderr=subprocess.STDOUT,
+                                              start_new_session=True)
+                            finally:
+                                # popen child holds its own dup of the fd after spawn; close our handle
+                                try:
+                                    out_f.close()
+                                except Exception:
+                                    pass
+                            self.log('sleepbt_off: restarted q2btattach for BT re-attach (best-effort)')
+                            self.sleep(2.0)
+                    self._run(['systemctl', 'start', '--no-block', 'bluetooth.service'], timeout=15)
+                    self.log('sleepbt_off: bluetooth.service start issued')
+            except Exception as e:
+                self.log('BT restore exception: %s' % e)
+            try:
+                if island_stopped_by_us:
+                    # Critical: q2island-wait exits 0 immediately if /run/q2island.done exists!
+                    self.unlink_quiet(self.p('/run/q2island.done'))
+                    self.log('removed /run/q2island.done before restarting q2-island.service')
+                    rc_i, _, err_i = self._run(['systemctl', 'start', '--no-block', 'q2-island.service'], timeout=15)
+                    self.log('q2-island.service restart --no-block rc=%d %s' % (rc_i, (err_i or '').strip()[:120]))
+            except Exception as e:
+                self.log('island restart exception: %s' % e)
+            try:
+                self.touch_ignore()
+                self.sleep(1.5)
+                self.drop_ignore()
+            except Exception:
+                self.drop_ignore()
+            self.set_state('idle')
+            self.log('deep cycle finished (%s, rc=%d)' % (reason, rc_final), to_kmsg=True)
+        return rc_final
+
+    # ---- status / CLI entry -----------------------------------------------------------------------
+
+    def status_text(self):
+        lines = ['q2sleep status (read-only)']
+        for f in ('sleepstandby', 'allowsuspend', 'sleepprox', 'sleepbt_off', 'sleepnomute', 'sleepnofreeze', 'nobt'):
+            lines.append('  /var/lib/q2/%-14s %s' % (f, 'present' if self.has_flag(f) else 'absent'))
+        stimeout = self.read_text(os.path.join(self.q2_dir, 'sleeptimeout'))
+        smode = self.read_text(os.path.join(self.q2_dir, 'sleepmode'))
+        lines.append('  sleeptimeout=%r sleepmode=%r' % (stimeout, smode))
+        lines.append('  ' + ' '.join('%s=%r' % (n, self.read_text(os.path.join(self.q2_dir, n))) for n in ('sleeptracking', 'sleepoff', 'autosleep')))
+        lines.append('  battery: %r (percent, on battery)' % (self.battery(),))
+        envs = {k: v for k, v in os.environ.items() if k.startswith('Q2SLEEP_')}
+        lines.append('  env overrides: %s' % (json.dumps(envs, sort_keys=True) if envs else 'none'))
+        lines.append('  active mode from flags: %s' % self.mode_from_flags())
+        lines.append('  state file: %r' % self.read_text(self.state_path))
+        lines.append('  /sys/power/state: %r' % self.read_text(self.p('/sys/power/state')))
+        lines.append('  /sys/power/mem_sleep: %r' % self.read_text(self.p('/sys/power/mem_sleep')))
+        lines.append('  rtc wakealarm: %r' % self.read_text(self.p('/sys/class/rtc/rtc0/wakealarm')))
+        lines.append('  ttyHS open holders: %s' % (self.ttyhs_holders() or 'none'))
+        lines.append('  log: /var/log/q2/sleep.txt   wake standby now: sudo q2sleep wake   force unblank: sudo q2kms on')
+        return '\n'.join(lines)
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cmd = argv[0] if argv else 'status'
+    s = SleepSession()
+    if cmd == 'status':
+        print(s.status_text())
+        return 0
+    if cmd == 'wake':
+        os.makedirs(s.run_dir, exist_ok=True)
+        s.write_bytes(s.wake_path, (str(time.time()) + '\n').encode('ascii'))
+        print('q2sleep: wake requested (%s)' % s.p('/run/q2sleep/wake'))
+        return 0
+    if cmd == 'watch':
+        return s.run_watch()
+    if cmd not in ('systemd', 'standby', 'deep', 'recover'):
+        sys.stderr.write('usage: q2sleep [systemd|standby|deep|wake|recover|watch|status]\n')
+        return 64
+
+    s.install_signals()
+    try:
+        if not s.acquire_lock():
+            if cmd == 'recover':   # one is running: nothing to recover
+                return 0
+            msg = 'another q2sleep instance is running (%s); refusing concurrent run' % getattr(s, 'lock_error', 'lock busy')
+            s.log(msg)
+            sys.stderr.write('q2sleep: %s\n' % msg)
+            return 2
+        try:
+            s.recover()
+            if cmd == 'recover':
+                return 0
+            if cmd == 'systemd':
+                m = s.mode_from_flags()
+                if m == 'none':
+                    s.log('refusing systemd sleep: neither /var/lib/q2/sleepstandby nor /var/lib/q2/allowsuspend is present')
+                    return 1
+                return s.run_standby() if m == 'standby' else s.run_deep()
+            if cmd == 'standby':
+                return s.run_standby()
+            return s.run_deep()
+        finally:
+            s.release_lock()
+    finally:
+        s.restore_signals()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

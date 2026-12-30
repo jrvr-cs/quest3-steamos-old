@@ -1,0 +1,6 @@
+[Unit]
+Description=Start the Android app chosen in the headset
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /opt/q2apps/apk.py
+ExecStopPost=/bin/rm -f /run/user/1000/q2-apk

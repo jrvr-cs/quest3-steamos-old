@@ -7,7 +7,9 @@ on:
     paths:
       - '.github/workflows/build.yml'
       - 'kernel/**'
+      - 'base/**'
       - 'patches/**'
+      - 'third_party/**'
       - 'port/**'
       - 'src/**'
 
@@ -16,8 +18,6 @@ permissions:
 
 env:
   KERNEL: 68d9bc7a4b905ebe1da6ff706206949c2ab827f3
-  UPSTREAM: f537f214f682c2d6f9e4a617cf422fa76e5a6054
-  VULKAN: v1.4.372
   MAKEVARS: ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- REAL_CC=clang
 
 jobs:
@@ -35,24 +35,16 @@ jobs:
             build-essential bc bison flex libssl-dev libelf-dev binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu \
             libc6-dev-arm64-cross clang lld llvm glslang-tools git curl cpio rsync kmod python3
 
-      - name: Fetch the Quest 2 and 3S port
-        run: |
-          git init -q upstream
-          git -C upstream fetch -q --depth 1 https://github.com/Pubert-CS/quest2-steamos.git "$UPSTREAM"
-          git -C upstream checkout -q FETCH_HEAD
-          git -C upstream apply -v ../patches/quest3-port.patch
-
       - name: Build the headset programs
         run: |
           mkdir programs
           aarch64-linux-gnu-gcc -O2 -static -o programs/q3serve src/q3serve.c
-          aarch64-linux-gnu-gcc -D_GNU_SOURCE -O2 -static -o programs/q3nbd upstream/quest3s/q3nbd.c
-          aarch64-linux-gnu-gcc -O2 -static -o programs/qscreen upstream/qscreen/qscreen.c -lm
+          aarch64-linux-gnu-gcc -D_GNU_SOURCE -O2 -static -o programs/q3nbd base/quest3s/q3nbd.c
+          aarch64-linux-gnu-gcc -O2 -static -o programs/qscreen base/qscreen/qscreen.c -lm
           sh src/android/build.sh src/android/q3sound.c programs/q3stone
           sh src/android/build.sh src/android/q3eyes.c programs/q3eyes
-          git clone -q --depth 1 --branch "$VULKAN" https://github.com/KhronosGroup/Vulkan-Headers.git vulkan
-          sh src/vr/build.sh upstream vulkan programs
-          python3 -B upstream/tools/test_driver_load.py programs/driver_q2hmd.so
+          sh src/vr/build.sh base third_party/vulkan programs
+          python3 -B base/tools/test_driver_load.py programs/driver_q2hmd.so
 
       - name: Fetch Meta's Quest 3 kernel
         run: |
@@ -60,7 +52,7 @@ jobs:
           git -C kernel-src fetch -q --depth 1 https://github.com/facebookincubator/oculus-linux-kernel.git "$KERNEL"
           git -C kernel-src checkout -q FETCH_HEAD
           cd kernel-src
-          git apply -v ../upstream/patches/q3s-*.patch ../patches/kernel-newer-clang.patch ../patches/quest3-audio-gpr.patch ../patches/quest3-bluetooth.patch
+          git apply -v ../base/patches/q3s-*.patch ../patches/kernel-newer-clang.patch ../patches/quest3-audio-gpr.patch ../patches/quest3-bluetooth.patch
 
       - name: Fetch clang r450784e
         run: |
@@ -78,17 +70,17 @@ jobs:
           make $MAKEVARS O=../out olddefconfig
           grep '^CONFIG_' ../kernel/steamos.fragment | while read -r option; do grep -qxF "$option" ../out/.config || { echo "not set: $option"; exit 1; }; done
           make $MAKEVARS O=../out -j"$(nproc)" Image modules
-          make $MAKEVARS O=../out M="$GITHUB_WORKSPACE/upstream/kernel/ntsync" KCFLAGS="-fmacro-prefix-map=$GITHUB_WORKSPACE/=" modules
+          make $MAKEVARS O=../out M="$GITHUB_WORKSPACE/base/kernel/ntsync" KCFLAGS="-fmacro-prefix-map=$GITHUB_WORKSPACE/=" modules
           make $MAKEVARS O=../out INSTALL_MOD_PATH=../modules INSTALL_MOD_STRIP=1 modules_install > /dev/null
           mkdir -p ../modules/lib/modules/own
-          "$GITHUB_WORKSPACE/clang/bin/llvm-strip" --strip-debug -o ../modules/lib/modules/own/ntsync.ko ../upstream/kernel/ntsync/ntsync.ko
+          "$GITHUB_WORKSPACE/clang/bin/llvm-strip" --strip-debug -o ../modules/lib/modules/own/ntsync.ko ../base/kernel/ntsync/ntsync.ko
           rm -f ../modules/lib/modules/*/build ../modules/lib/modules/*/source
           tar -C ../modules -czf ../modules.tar.gz lib
 
       - name: Pack and test
         run: |
           mkdir -p parts
-          python3 port/build_parts.py --upstream upstream --kernel out/arch/arm64/boot/Image --modules modules.tar.gz --programs programs
+          python3 port/build_parts.py --kernel out/arch/arm64/boot/Image --modules modules.tar.gz --programs programs
           python3 port/test_port.py
 
       - uses: actions/upload-artifact@v4

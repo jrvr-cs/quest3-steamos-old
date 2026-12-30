@@ -1,0 +1,6 @@
+[Unit]
+Description=Watch for an Android app chosen in the headset
+[Path]
+PathExists=/run/user/1000/q2-apk
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+# desk-290: keep Steam's UI off the cores SteamVR's compositor uses.  With the big dashboard open, Steam's web UI
+# compositor thread runs a whole core flat out (desk-286..289 profiles); the compositor's render thread needs ~0.75 core.
+# Steam -> CPUs 0-5; vrcompositor -> CPUs 6-7 (the two fastest cores).  Off: /var/lib/q2/noaffinity
+# desk-297: Steam's web UI on CPUs 2-6 - what Valve's own ARM64 steamwebhelper.sh does (taskset 0x7c)
+# desk-296: the threads that draw Steam's UI (Chromium's VizCompositorThread and the GPU process main thread) on the big cores
+# 4-6 only (the little cores 0-3 are about 3x slower).
+# desk-445: was a shell script that looked through all ~650 processes six times every 5 s and set every thread of Steam again each
+# time.  Now one look at the list of processes, and only new programs and threads are touched; everything again once a minute.
+# desk-446: a game's three busiest threads (it waits for those) on the fast cores 4-7; the scheduler also puts them on the slow
+# ones.  The rest of the game stays on 2-7 (q2steam: STEAM_LAUNCH_WRAPPER_AFFINITY_LIST).  The compositor goes first on 6-7.
+# desk-450: vrserver (tracking, controllers) goes before Steam and games too, on any core.  And while SteamVR runs, idle cores only
+# doze: from deep sleep a fast core takes 1.06 ms to wake up, 6.6 ms when all slept (Qualcomm's kona-pm.dtsi), again and again within a
+# frame of 13.9 ms.  Costs some battery and warmth.  Not in sleep mode (SteamVR is stopped then).  Off: /var/lib/q2/nofastwake
+# desk-454: a game goes before Steam's interface and everything else in the background (they were equals), after the compositor,
+# tracking and vrserver.  Off: /var/lib/q2/nogamefirst
+import os, sys, time
+STEAM, COMP, WEB, UI, SMALL = range(0, 6), range(6, 8), range(2, 7), range(4, 7), range(0, 4)
+GAME, FAST = range(2, 8), range(4, 8); MOST = 3; BUSY = 0.15       # BUSY = part of a core
+FIRST = {'comp': -10, 'server': -5, 'game': -4}
+OWN = range(2, 7)                                                  # a thread on these has not chosen its cores itself
+QUEST3 = os.path.exists('/opt/q3s/quest3')
+if QUEST3:      # 6 cores that hardly differ: 0-1 up to 2.05 GHz, 2-5 up to 2.36.  While a game runs, Steam and SteamVR's web pages get 0-1
+    STEAM, COMP, WEB, UI, SMALL = range(6), range(2, 6), range(6), range(6), range(2)
+    GAME, FAST, OWN = range(6), range(2, 6), range(2, 6)
+LITTLE = range(2)
+def kind(cmd):
+    """what a program is, by its command line (bytes) -> CPUs of its threads, or None: not ours"""
+    a = cmd.replace(b' ', b'\0').split(b'\0'); p = a[0]; n = p.rsplit(b'/', 1)[-1]      # Chromium writes its own over it, with spaces
+    if n == b'vrcompositor': return 'comp'
+    if n == b'vrserver': return 'server'
+    if QUEST3 and n.startswith(b'vrwebhelper'): return 'web'
+    if b'steamrtarm64/steamwebhelper' in p: return 'gpu' if b'--type=gpu-process' in cmd else 'web'
+    if p.endswith(b'steamrtarm64/steam'): return 'steam'
+    if n.startswith(b'python') and b'/usr/bin/q2vrdash' in a[1:3]: return 'small'
+    return None
+def is_game(env):
+    """-> the game's number or None.  Steam sets SteamGameId for what belongs to a game; 250820 = SteamVR itself"""
+    return next((v[12:].decode() for v in env.split(b'\0') if v.startswith(b'SteamGameId=') and v[12:].isdigit() and v[12:] not in (b'0', b'250820')), None)
+def busiest(used, fast):
+    """used: {thread: part of a core}, fast: those on the fast cores now (they stay unless another one is clearly busier)"""
+    v = {t: u * (1.5 if t in fast else 1) for t, u in used.items()}
+    return set(sorted((t for t in v if v[t] >= BUSY), key=lambda t: (-v[t], t))[:MOST])
+def cpus(k, thread, game=False):
+    if QUEST3 and game and k != 'comp': return LITTLE
+    if k == 'gpu' and (thread in ('VizCompositorTh', 'CrGpuMain') or thread.startswith('steamwebhelper')): return UI
+    return {'comp': COMP, 'web': WEB, 'gpu': WEB, 'steam': STEAM, 'small': SMALL}[k]
+class Places:
+    def __init__(s, proc='/proc', put=getattr(os, 'sched_setaffinity', None), get=getattr(os, 'sched_getaffinity', None),
+                 nice=lambda t, n: os.setpriority(os.PRIO_PROCESS, t, n), clock=time.monotonic, hz=100):
+        s.proc = proc; s.put = put; s.get = get; s.nice = nice; s.clock = clock; s.hz = hz; s.even = '/var/lib/q2/nogamefirst'
+        s.seen = {}; s.n = 0                                    # pid: [kind, looks, threads done]
+        s.busy = False                                          # a game runs
+        s.games = {}; s.ticks = {}; s.fast = set(); s.at = None # pid: is it a game's; thread: CPU time; threads we moved
+    def rd(s, *p):
+        with open('/'.join((s.proc,) + p), 'rb') as f: return f.read()
+    def step(s):
+        s.n += 1
+        busy = any(s.games.values())
+        if s.n % 12 == 1 or QUEST3 and busy != s.busy: s.seen = {}
+        s.busy = busy
+        pids = [p for p in os.listdir(s.proc) if p.isdigit()]
+        for p in set(s.seen) - set(pids): del s.seen[p]
+        for p in set(s.games) - set(pids): del s.games[p]
+        for p in pids:
+            e = s.seen.setdefault(p, [None, 0, set()])
+            try:
+                if e[1] < 3:                      # a new one is looked at three times: scripts turn into programs
+                    e[1] += 1; k = kind(s.rd(p, 'cmdline'))
+                    if k != e[0]: e[0] = k; e[2] = set()
+                    if e[1] == 3 and p not in s.games: s.games[p] = not k and b'fossilize' not in s.rd(p, 'cmdline') and is_game(s.rd(p, 'environ'))
+                if not e[0]: continue
+                ts = set(os.listdir('%s/%s/task' % (s.proc, p)))
+                for t in ts - e[2]:
+                    if e[0] != 'server': s.put(int(t), cpus(e[0], s.rd(p, 'task', t, 'comm').decode('latin1').strip(), s.busy))
+                    if e[0] in FIRST: s.nice(int(t), FIRST[e[0]])
+                e[2] = ts
+            except (OSError, ValueError): e[2] = set()      # gone, or a thread ended meanwhile: again next time
+        s.game()
+    def awake(s):
+        """SteamVR runs and is not stopped by sleep mode"""
+        for p in (p for p, e in s.seen.items() if e[0] == 'comp'):
+            try:
+                if s.rd(p, 'stat').rsplit(b')', 1)[1].split()[0] not in (b'T', b't', b'Z'): return True
+            except (OSError, IndexError): pass
+        return False
+    def game(s):
+        now = s.clock(); dt = now - s.at if s.at is not None else 0; s.at = now; ticks = {}; first = not os.path.exists(s.even)
+        for p in (p for p, g in s.games.items() if g):
+            try: ts = os.listdir('%s/%s/task' % (s.proc, p))
+            except OSError: continue
+            for t in ts:
+                try:
+                    f = s.rd(p, 'task', t, 'stat').rsplit(b')', 1)[1].split(); ticks[int(t)] = int(f[11]) + int(f[12])
+                    if f[16] == b'0' and first: s.nice(int(t), FIRST['game'])      # one with a priority of its own keeps it
+                except (OSError, IndexError, ValueError): pass
+        used = {t: (n - s.ticks[t]) / s.hz / dt for t, n in ticks.items() if t in s.ticks} if dt > 0 else {}
+        s.ticks = ticks; s.fast &= set(ticks); want = busiest(used, s.fast)
+        for t in (want ^ s.fast) if used else ():
+            try:
+                if t in s.fast: s.fast.discard(t); s.put(t, GAME)
+                elif set(s.get(t)) >= set(OWN): s.put(t, FAST); s.fast.add(t)      # else: the game chose its cores itself
+            except OSError: pass
+class Doze:
+    """the kernel keeps to the limit for as long as the file is open (microseconds; dozing takes 43 to 51, the next step 531)"""
+    def __init__(s, dev='/dev/cpu_dma_latency', off='/var/lib/q2/nofastwake'): s.dev = dev; s.off = off; s.f = None
+    def set(s, on):
+        on = on and not os.path.exists(s.off)
+        try:
+            if on and not s.f:
+                f = open(s.dev, 'r+b', buffering=0)
+                try: f.write((100).to_bytes(4, 'little'))
+                except OSError: f.close(); raise
+                s.f = f
+            elif s.f and not on: s.f.close(); s.f = None
+        except OSError: pass
+if __name__ == '__main__':
+    x = Places(hz=os.sysconf('SC_CLK_TCK')); told = None; doze = Doze()
+    while not os.path.exists('/var/lib/q2/noaffinity'):
+        x.step(); ids = ' '.join(sorted({g for g in x.games.values() if g})); doze.set(x.awake() and (not QUEST3 or bool(ids)))
+        if ids != told:                                         # desk-447: for q2vrdash, which finds the best resolution per game
+            with open('/run/q2game.n', 'w') as f: f.write(ids)
+            os.replace('/run/q2game.n', '/run/q2game'); told = ids
+        time.sleep(5)

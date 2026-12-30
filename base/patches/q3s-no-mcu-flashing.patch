@@ -1,0 +1,70 @@
+diff --git a/drivers/staging/oculus/mcu/swd/swd_driver.c b/drivers/staging/oculus/mcu/swd/swd_driver.c
+--- a/drivers/staging/oculus/mcu/swd/swd_driver.c
++++ b/drivers/staging/oculus/mcu/swd/swd_driver.c
+@@ -23,7 +23,9 @@ static ssize_t swd_driver_update_firmware_store(struct device *dev,
+ 				     struct device_attribute *attr,
+ 				     const char *buf, size_t count)
+ {
+-	return fwupdate_update_firmware_store(dev, buf, count);
++	/* Quest 3S SteamOS port: only Quest OS updates this chip; a bad image here means no tracking and no controllers */
++	dev_warn(dev, "firmware update refused (Quest 3S SteamOS port)");
++	return -EPERM;
+ }
+ 
+ static int swd_driver_init_flash_parameters(struct device *dev, struct swd_mcu_data *mcudata, struct device_node *node)
+diff --git a/drivers/staging/oculus/mcu/syncboss/syncboss_spi_core.c b/drivers/staging/oculus/mcu/syncboss/syncboss_spi_core.c
+--- a/drivers/staging/oculus/mcu/syncboss/syncboss_spi_core.c
++++ b/drivers/staging/oculus/mcu/syncboss/syncboss_spi_core.c
+@@ -519,6 +519,38 @@ static int syncboss_release(struct inode *inode, struct file *f)
+ 	return 0;
+ }
+ 
++/*
++ * Quest 3S SteamOS port: packets that change the firmware, keys or pairing of the SyncBoss, the camera FPGA or a controller.
++ * Only Quest OS may send those. A packet is type, sequence number, length, data. The list is that of mcu_change() in the
++ * port's image/src/island/shim.c.
++ */
++static bool syncboss_packet_refused(const u8 *p, size_t n)
++{
++	for (; n; n -= 3 + p[2], p += 3 + p[2]) {
++		switch (p[0]) {
++		case 0xbf: case 0xc3: case 0xc4: case 0xc5:	/* unlock updates, write, prepare, restart into the updater */
++		case 0x58: case 0x3d: case 0x6b: case 0xd1:	/* display bridge update, FPGA power and mode, factory mode, unpair */
++			return true;
++		case 0xfb:					/* FPGA: only read flash, read state, calibrate */
++			if (n < 7 || (p[6] != 0x03 && p[6] != 0x12 && p[6] != 0x20))
++				return true;
++			break;
++		case 3:						/* "set data": the command is the first data byte */
++			switch (n > 3 ? p[3] : 0) {
++			case 0xc3: case 0x86: case 0x27:	/* write firmware, provisioning data, debug shell */
++			case 0x19: case 0x1a: case 0xe3: case 0xfd:	/* factory calibration of the controls, pairing keys */
++				return true;
++			case 0x8f: case 0xe2:			/* to a controller: prepare update, update data */
++				if (n > 23 && (p[23] == 0x21 || p[23] == 0x23))
++					return true;
++			}
++		}
++		if (n < 3 || n < 3 + p[2])
++			break;
++	}
++	return false;
++}
++
+ /* /dev/syncboss0 write handler */
+ static ssize_t syncboss_write(struct file *filp, const char __user *buf,
+ 			      size_t count, loff_t *f_pos)
+@@ -541,6 +573,13 @@ static ssize_t syncboss_write(struct file *filp, const char __user *buf,
+ 		return -EFAULT;
+ 	}
+ 
++	if (syncboss_packet_refused(kbuf, count)) {
++		dev_warn(dev, "packet %*ph from %s refused (Quest 3S SteamOS port)",
++			 (int)min_t(size_t, count, 4), kbuf, current->comm);
++		kfree(kbuf);
++		return -EPERM;
++	}
++
+ 	status = queue_tx_packet(devdata, kbuf, count);
+ 	kfree(kbuf);
+ 

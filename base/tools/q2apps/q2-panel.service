@@ -1,0 +1,13 @@
+[Unit]
+Description=Quest Tools VR dashboard
+After=q2-vr.service user-runtime-dir@1000.service
+StartLimitIntervalSec=0
+[Service]
+User=steamos
+Environment=HOME=/home/steamos DISPLAY=:0 XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+ExecStartPre=/bin/sh -c 'until pgrep -x vrcompositor >/dev/null && test -e /tmp/q2vr/pid; do sleep 3; done'
+ExecStart=/usr/bin/python3 -u /opt/q2apps/panel.py
+Restart=always
+RestartSec=6
+TimeoutStartSec=infinity
+NoNewPrivileges=yes

@@ -1,0 +1,319 @@
+#!/usr/bin/python3
+# q2buttons (desk-298, desk-430) - the Quest 2's own buttons and power LED.  Same text as in src/init/init.
+#   power button (qpnp_pon, KEY_POWER):
+#     tap            sleep (desk-435: q2sleep).  Where sleep is refused (q2-nosuspend.conf) or /var/lib/q2/tapmenu exists:
+#                    opens / closes the SteamVR menu (desk-433: works without controllers); without VR, Steam's power menu
+#     held 2 s       power menu in the headset: SteamVR menu / Shut down / Restart / Cancel (drawn by q2vrdash); without VR,
+#                    Steam's own
+#     held 8 s       forced power-off straight from the kernel: the LED turns red, and it is off once the button is let
+#                    go, or 0.7 s later.  It has to come before the PMIC's own hard reset (~10 s), which restarts the
+#                    headset instead.  /var/lib/q2/forceoff_s = other time in seconds (3 to 8.5).
+#     touch /var/lib/q2/use_valve_powerbuttond: Valve's steamos-powerbuttond handles the button instead (desk-300).
+#   volume buttons (KEY_VOLUMEUP: gpio-keys, KEY_VOLUMEDOWN: qpnp_pon): system volume +-5 %, repeats while held.
+#     No controller on and the dashboard (or the power menu) open: a tap is a click on what the centre dot points at,
+#     holding still changes the volume.  BOTH held 2 s -> PC mode with the logs (desk-309).
+#     BOTH pressed together briefly: opens / closes the SteamVR menu, with or without controllers; starts SteamVR when it is
+#     not running (desk-437).
+#   While q2sleep has the headset asleep (desk-432, docs/SLEEP.md) a press only wakes it; the 8 s forced power-off stays.
+#   LED (desk-430): Meta's own colours and levels (config_notificationsBattery*ARGB in Quest OS 2.10's framework-res):
+#     charging FF4600, 90 % and up while charging 00FF00, 10 % and below FF0000, otherwise off.
+#     At 5 % of full brightness, which is glaring; /var/lib/q2/ledlevel = other percentage.  /var/lib/q2/noled = hands off.
+# Talks to q2vrdash through /run/q2req: menu ("<seq> open|click|close|dash", from here), ui (words "menu" "gaze", fresh within
+# 3 s, from q2vrdash), power ("poweroff" | "reboot", the choice made in the menu), steam (q2vrdash found no Steam: start it).
+# Log: /var/log/q2/buttons.txt.  Off: /var/lib/q2/nobuttons
+import ctypes, mmap, os, queue, struct, select, subprocess, threading, time, pwd
+
+KEY_POWER, KEY_VOLUP, KEY_VOLDOWN = 116, 115, 114
+MENU_S, FORCE_S, OFF_S, HOLD_S, REPEAT_S, PC_S, CHORD_S = 2.0, 8.0, 0.7, 0.5, 0.15, 2.0, 0.8
+
+class Keys:
+    """Button timing only, no I/O (tools/test_q2buttons.py runs it on a PC).  Both calls return a list of actions."""
+    def __init__(s, force_s=FORCE_S): s.force_s = force_s; s.power = None; s.done = set(); s.vol = {}; s.both = None; s.combo = False; s.undo = None
+    def feed(s, code, val, t, pointing):
+        if val not in (0, 1): return []
+        if code == KEY_POWER:
+            if val: s.power = t; s.done = set(); return []
+            held = s.power is not None; s.power = None
+            return [] if not held else ['tap'] if not s.done else ['off'] if 'force' in s.done and 'off' not in s.done else []
+        if code not in (KEY_VOLUP, KEY_VOLDOWN): return []
+        step = 'vol+' if code == KEY_VOLUP else 'vol-'
+        if val:
+            s.vol[code] = [t + HOLD_S, pointing, s.combo]          # next volume step, tap = click
+            if len(s.vol) == 2:
+                first = next(k for c, k in s.vol.items() if c != code)
+                s.both = t; s.combo = s.vol[code][2] = True
+                # both within HOLD_S = one gesture: the first key's volume step is taken back when it ends
+                s.undo = None if t >= first[0] or first[2] else [] if first[1] else ['vol-' if code == KEY_VOLDOWN else 'vol+']
+                return []
+            return [] if pointing else [step]
+        k = s.vol.pop(code, None); out = []
+        if k and k[1] and not s.combo and t < k[0]: out = ['click']
+        if s.both is not None and s.undo is not None and t - s.both < CHORD_S: out = s.undo + ['dash']
+        s.both = None
+        if not s.vol: s.combo = False
+        return out
+    def tick(s, t):
+        out = []
+        if s.power is not None:
+            for name, after in (('menu', MENU_S), ('force', s.force_s), ('off', s.force_s + OFF_S)):
+                if t - s.power >= after and name not in s.done: s.done.add(name); out.append(name)
+        if s.both is not None and t - s.both >= PC_S: s.both = None; out.append('pc')
+        if not s.combo:
+            for code, k in s.vol.items():
+                if t >= k[0]: k[:2] = t + REPEAT_S, False; out.append('vol+' if code == KEY_VOLUP else 'vol-')
+        return out
+    def standby(s): s.done.add('menu'); s.vol.clear(); s.both = None; s.combo = False   # q2sleep: a press only wakes
+    def busy(s): return s.power is not None or bool(s.vol)
+
+def led_color(cap, status):
+    """(r, g, b) for a battery level and the power supply class's status string."""
+    if cap <= 10: return (255, 0, 0)
+    if status == 'Full' or (status == 'Charging' and cap >= 90): return (0, 255, 0)
+    return (255, 0x46, 0) if status == 'Charging' else (0, 0, 0)
+
+def dim(rgb, level):
+    """rgb at level per cent; a colour's weaker parts never vanish."""
+    try: k = min(100.0, max(0.0, float(level))) / 100
+    except ValueError: k = 0.05
+    return tuple(max(1, round(v * k)) if v and k else 0 for v in rgb)
+
+LOG = '/var/log/q2/buttons.txt'; REQ = '/run/q2req'; NOSLEEP = '/etc/systemd/sleep.conf.d/q2-nosuspend.conf'
+EV = struct.Struct('llHHi')   # struct input_event on 64-bit
+LOGQ = queue.Queue()
+def log(m): LOGQ.put(time.strftime('%H:%M:%S ') + m + '\n')
+def logger():   # own thread: a stuck disk must not stop a forced power-off
+    while True:
+        m = LOGQ.get()
+        try:
+            with open(LOG, 'a') as f: f.write(m)
+        except OSError: pass
+def rd(p, d=''):
+    try:
+        with open(p) as f: return f.read().strip()
+    except (OSError, ValueError): return d
+def wr(p, v):
+    try:
+        with open(p, 'w') as f: f.write(v)
+        return True
+    except OSError as e: log('%s: %s' % (p, e)); return False
+def bg(f, *a): threading.Thread(target=f, args=a, daemon=True).start()   # nothing slow may hold up the power button's timing
+
+def devices():
+    out = {}; name = None
+    for line in open('/proc/bus/input/devices'):
+        if line.startswith('N: Name='): name = line.split('=', 1)[1].strip().strip('"')
+        if line.startswith('H: Handlers=') and name:
+            for h in line.split('=', 1)[1].split():
+                if h.startswith('event') and (name in ('gpio-keys', 'pmic_pwrkey', 'pmic_resin') or 'pon' in name): out['/dev/input/' + h] = name   # pmic_*: Quest 3S
+    return out
+
+def as_user(cmd):
+    try: return subprocess.run(['runuser', '-u', 'steamos', '--'] + cmd, env=ENV, timeout=5, capture_output=True, text=True)
+    except Exception as e: log('command failed: %s %s' % (cmd, e)); return None
+
+def steam_url(url):
+    # desk-299: like steam-powerbuttond (gamescope sessions): "<steam> -ifrunning <url>" hands it to the running client
+    for b in (HOME + '/.local/share/Steam/steamrtarm64/steam', HOME + '/.steam/root/ubuntu12_32/steam', '/usr/bin/steam'):
+        if not os.path.exists(b): continue
+        r = as_user([b, '-ifrunning', url])
+        log('-> %s -ifrunning %s: %s' % (b, url, 'rc %s' % r.returncode if r else 'failed'))
+        if r is not None and r.returncode == 0: return True
+    for p in (HOME + '/.steam/steam.pipe', HOME + '/.local/share/Steam/steam.pipe'):
+        if not os.path.exists(p): continue
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_NONBLOCK)   # no reader (Steam not running) -> ENXIO, never blocks
+            os.write(fd, (url + '\n').encode()); os.close(fd); log('-> %s (%s)' % (url, p)); return True
+        except OSError as e: log('%s: %s' % (p, e))
+    log('Steam not reachable for %s' % url); return False
+
+def volume(step):
+    r = as_user(['wpctl', 'set-volume', '-l', '1.0', '@DEFAULT_AUDIO_SINK@', step])
+    if r is None or r.returncode != 0:   # no WirePlumber CLI: PulseAudio's
+        r = as_user(['pactl', 'set-sink-volume', '@DEFAULT_SINK@', '+5%' if step.endswith('+') else '-5%'])
+    log('volume %s -> %s' % (step, 'ok' if r is not None and r.returncode == 0 else 'FAILED %s' % (r.stderr.strip()[:120] if r else '')))
+
+def start_pc(why):
+    log('PC mode (%s)' % why)
+    try:
+        r = subprocess.run(['systemd-run', '--no-block', '--collect', '--unit=q2-usbpc-req', '/usr/bin/q2usbpc'], capture_output=True, timeout=10)
+        if r.returncode == 0: return
+    except Exception: pass
+    subprocess.Popen(['/usr/bin/q2usbpc'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+def go_to_sleep():
+    # Not through Steam (steam://shortpowerpress), which may be busy or not running.  -i: whatever inhibits sleep, the button wins.
+    for cmd in (['systemctl', 'suspend', '-i'],
+                ['systemd-run', '--no-block', '--collect', '--unit=q2-standby', '-p', 'ExecStopPost=/usr/bin/q2sleep recover', '/usr/bin/q2sleep', 'standby']):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            log('-> %s: rc %d %s' % (' '.join(cmd[:2]), r.returncode, r.stderr.strip()[:160]))
+            if r.returncode == 0: return
+        except Exception as e: log('%s: %s' % (cmd[0], e)); return   # it may still be under way: not a second one
+
+# ---- LED
+led_now = None
+def led(rgb):
+    global led_now
+    if rgb == led_now or os.path.exists('/var/lib/q2/noled'): return
+    ok = True
+    for c, v in zip(('red', 'green', 'blue'), rgb):
+        d = '/sys/class/leds/%s/' % c
+        ok = wr(d + 'trigger', 'none') and wr(d + 'brightness', str(v)) and ok   # the device tree starts them on the "timer" trigger
+    if ok: log('LED %02x%02x%02x' % rgb)
+    led_now = rgb
+def led_battery():
+    B = '/sys/class/power_supply/battery/'
+    cap = rd('/sys/class/power_supply/bq27z561-0/capacity') or rd(B + 'capacity')   # the fuel gauge is the accurate one (desk-373)
+    try: led(dim(led_color(int(cap), rd(B + 'status')), rd('/var/lib/q2/ledlevel')))
+    except ValueError: pass   # no battery node
+
+# ---- power menu and pointer (q2vrdash)
+seq = int(time.time())
+def menu(verb):
+    global seq
+    seq += 1
+    if wr(REQ + '/.menu', '%d %s\n' % (seq, verb)): os.replace(REQ + '/.menu', REQ + '/menu')
+def vr_up():   # q2vrdash is running
+    try: return time.time() - os.stat(REQ + '/ui').st_mtime < 3
+    except OSError: return False
+def ui(): return rd(REQ + '/ui').split() if vr_up() else []
+def power_menu():
+    menu('open'); time.sleep(1.0)
+    if 'menu' not in ui(): log('no power menu from q2vrdash (VR not running?) - Steam\'s'); steam_url('steam://longpowerpress')
+def steamvr_menu():
+    if vr_up(): menu('dash'); return
+    st = rd('/tmp/q2vr/state', 'stopped')
+    if st in ('running', 'starting'): log('SteamVR menu: SteamVR is %s, but q2vrdash is not ready yet' % st); return
+    log('SteamVR menu: SteamVR is not running - starting it')
+    try: subprocess.run(['/usr/bin/q2vr', 'start'], timeout=10)
+    except Exception as e: log('q2vr start: %s' % e)
+def tap_trigger():
+    # the driver's pointer hand (q2ptr: u32 seqlock, f64 yaw, pitch, buttons ...): press and release its trigger
+    try:
+        with open('/dev/shm/q2ptr', 'r+b') as f, mmap.mmap(f.fileno(), 4096) as m:
+            for b in (1.0, 0.0):
+                s = struct.unpack_from('<I', m, 0)[0] | 1
+                struct.pack_into('<I', m, 0, s); struct.pack_into('<d', m, 24, b); struct.pack_into('<I', m, 0, (s + 1) & 0xffffffff)
+                time.sleep(0.08)
+    except (OSError, ValueError) as e: log('pointer click: %s' % e)
+
+gaze_now = None
+def gaze(on):
+    # tells the driver (magic "GAZE" at q2ptr + 56) to put the pointer hand's laser exactly on the centre dot
+    global gaze_now
+    if on == gaze_now: return
+    try:
+        with open('/dev/shm/q2ptr', 'r+b') as f: f.seek(56); f.write(b'GAZE' if on else bytes(4))
+        gaze_now = on
+    except OSError: pass
+
+def sleeping():
+    # q2sleep keeps its PID here while it blanks the panel, and for a second after it; a dead one does not count
+    try:
+        with open('/proc/%d/cmdline' % int(rd('/run/q2sleep/ignore', '0')), 'rb') as f: return b'q2sleep' in f.read()
+    except (OSError, ValueError): return False
+
+t_force = 0.0
+def force_prepare():
+    global t_force
+    t_force = time.monotonic()
+    log('power button held %.0f s: forced power-off' % KEYS.force_s); led((255, 0, 0))
+    bg(wr, '/var/lib/q2/off-marker', ''); time.sleep(0.1)   # init: a power-on by the charger after this only charges
+    for p in ('panic', 'panic_on_oops'): wr('/proc/sys/kernel/' + p, '0')   # CONFIG_PANIC_TIMEOUT=-1 would restart it
+    wr('/proc/sys/kernel/sysrq', '1')
+    for c in 'su': wr('/proc/sysrq-trigger', c)          # sync, remount read-only; both run in the kernel's own workers
+def force_off():
+    time.sleep(max(0, t_force + OFF_S - time.monotonic()))   # the remount above
+    ctypes.CDLL(None).reboot(0x4321FEDC)                 # RB_POWER_OFF: no systemd, no waiting for programs
+    wr('/proc/sysrq-trigger', 'o')
+
+def act(a):
+    if a == 'force': force_prepare()
+    elif a == 'off': force_off()
+    elif a == 'menu': log('power button held %.0f s: power menu' % MENU_S); bg(power_menu)
+    elif a == 'tap':
+        if 'menu' in ui(): menu('close'); return
+        log('power button tap')
+        # Quest 3: the button is easily touched while putting it on, so a tap sleeps only if /var/lib/q2/tapsleep exists
+        quest3 = os.path.exists('/opt/q3s/quest3') and not os.path.exists('/var/lib/q2/tapsleep')
+        if not (quest3 or os.path.exists(NOSLEEP) or os.path.exists('/var/lib/q2/tapmenu')): bg(go_to_sleep)
+        elif quest3 and not vr_up() and rd('/tmp/q2vr/state', '') == 'starting': log('SteamVR is starting: nothing done')
+        elif vr_up(): menu('dash')
+        else: bg(steam_url, 'steam://longpowerpress')
+    elif a == 'dash': log('both volume buttons: SteamVR menu'); bg(steamvr_menu)
+    elif a == 'click':
+        if 'menu' in ui(): menu('click')
+        else: bg(tap_trigger)
+    elif a == 'pc': bg(start_pc, 'both volume buttons held 2 s')
+    else: bg(volume, '5%' + a[-1])
+
+def main():
+    global UID, HOME, ENV, KEYS
+    if os.path.exists('/var/lib/q2/nobuttons'): return
+    bg(logger); ctypes.CDLL(None).mlockall(1)            # MCL_CURRENT: still answers when memory or the disk is stuck
+    try: pw = pwd.getpwnam('steamos'); UID = pw.pw_uid; HOME = pw.pw_dir
+    except KeyError: UID, HOME = 1000, '/home/steamos'
+    ENV = dict(os.environ, XDG_RUNTIME_DIR='/run/user/%d' % UID, HOME=HOME)
+    try: force_s = min(8.5, max(MENU_S + 1, float(rd('/var/lib/q2/forceoff_s'))))
+    except ValueError: force_s = FORCE_S
+    KEYS = Keys(force_s)
+    try: os.makedirs(REQ, exist_ok=True); os.chmod(REQ, 0o1777)
+    except OSError: pass
+    fds = {}
+    def reopen():
+        for path, name in devices().items():
+            if path in fds.values(): continue
+            try: fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK); fds[fd] = path; log('listening on %s (%s)' % (path, name))
+            except OSError as e: log('%s: %s' % (path, e))
+    reopen()
+    # desk-300: Valve's own Frame daemon on our power button, on request
+    STOCK = '/usr/lib/hwsupport/steamos-powerbuttond'; stock = None
+    if os.path.exists(STOCK) and os.path.exists('/var/lib/q2/use_valve_powerbuttond'):
+        pon = [p for p, n in devices().items() if 'pon' in n]
+        try:
+            stock = subprocess.Popen(['runuser', '-u', 'steamos', '--', STOCK] + pon, env=ENV, stdout=open(LOG, 'a'), stderr=subprocess.STDOUT)
+            log('power button: Valve\'s steamos-powerbuttond (pid %d) on %s' % (stock.pid, ' '.join(pon)))
+        except Exception as e: log('steamos-powerbuttond failed: %s' % e)
+    slow = scan = woke = 0.0; asleep = None
+    while True:
+        now = time.monotonic()
+        if now >= slow:
+            slow = now + 1.0
+            if 'force' not in KEYS.done: led_battery()
+            for q in (REQ + '/usbpc', '/tmp/q2req-usbpc'):
+                if os.path.exists(q):
+                    try: os.unlink(q)
+                    except OSError: pass
+                    bg(start_pc, 'asked by ' + q)
+            if os.path.exists(REQ + '/steam'):
+                try: os.unlink(REQ + '/steam')
+                except OSError: pass
+                log('q2vrdash: no Steam for the SteamVR menu - starting it')
+                bg(lambda: subprocess.run(['systemd-run', '--no-block', '--collect', '--unit=q2-steam-req', '-p', 'KillMode=process', '/usr/bin/q2steam', 'start']))
+            if now >= scan: scan = now + 30; reopen()
+        want = rd(REQ + '/power')
+        if want:
+            try: os.unlink(REQ + '/power')
+            except OSError: pass
+            if want in ('poweroff', 'reboot'): log('power menu: %s' % want); bg(subprocess.run, ['systemctl', want])
+        r, _, _ = select.select(list(fds), [], [], 0.05 if KEYS.busy() else 0.25)
+        now = time.monotonic(); acts = []
+        z = time.clock_gettime(time.CLOCK_BOOTTIME) - now      # grows only while suspended
+        if asleep is not None and z - asleep > 0.5: woke = now; KEYS = Keys(force_s); log('woke up')
+        asleep = z
+        gaze('gaze' in ui())
+        slp = sleeping()
+        if slp: KEYS.standby()
+        for fd in r:
+            try: data = os.read(fd, EV.size * 64)
+            except OSError: os.close(fd); fds.pop(fd, None); KEYS = Keys(force_s); continue
+            for i in range(0, len(data) - EV.size + 1, EV.size):
+                _, _, typ, code, val = EV.unpack_from(data, i)
+                if woke and now - woke < 1.5 and code == KEY_POWER: continue   # the press that woke it must not put it back to sleep
+                if typ != 1 or (code == KEY_POWER and stock is not None and stock.poll() is None): continue   # EV_KEY
+                if slp and code != KEY_POWER: continue
+                acts += KEYS.feed(code, val, now, bool(ui()))
+                if slp: KEYS.standby()
+        for a in acts + KEYS.tick(now): act(a)
+
+if __name__ == '__main__': main()

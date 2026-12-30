@@ -1,0 +1,22 @@
+Quest 3S: the USB network stopped for seconds, or for good, under load. ncm_tx_timeout() sends the last, partly filled
+NTB, but when every request was in use it gave up, and nothing started the timer again.
+
+--- a/drivers/usb/gadget/function/f_ncm.c
++++ b/drivers/usb/gadget/function/f_ncm.c
+@@ -1175,7 +1175,15 @@
+ 		 * XXX and performed in some way outside of the ndo_start_xmit
+ 		 * XXX interface.
+ 		 */
+-		netdev->netdev_ops->ndo_start_xmit(NULL, netdev);
++		if (netdev->netdev_ops->ndo_start_xmit(NULL, netdev) ==
++		    NETDEV_TX_BUSY) {
++			/* No free request.  Only the first frame of an NTB
++			 * starts this timer, so try again, or the NTB waits
++			 * until enough further frames fill it.
++			 */
++			hrtimer_forward_now(data, TX_TIMEOUT_NSECS);
++			return HRTIMER_RESTART;
++		}
+ 	}
+ 	return HRTIMER_NORESTART;
+ }

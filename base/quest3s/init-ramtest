@@ -1,0 +1,181 @@
+#!/bin/sh
+# First program of the Quest 3S RAM test image (quest3s/pack_ramtest.py).
+# 3S kernel and drivers (stock or our own) + this: a root shell on a USB serial port. Mounts no partition of the headset.
+# LED: blue = started, green = USB console up, red = no USB controller. Restarts into Quest OS after 2 minutes if no PC
+# sees it, else after 15 minutes unless /tmp/stay exists.
+# With --steamos in the image (/etc/q3s = quest3s/steamos-root.sh) it then gets SteamOS's disk from the PC over the same
+# cable (q3nbd) and goes on with the port's own start script. The storage driver is left out: nothing can write to the headset.
+# q3s_storage= on the command line (pack_ramtest.py --storage) loads it, and quest3s/storage.sh guards it. run: SteamOS is on the
+# headset, no PC and no time limit. copy: puts it there. look: as without, only that the partitions can be read.
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin
+mount -t proc proc /proc; mount -t sysfs sys /sys
+mount -t tmpfs -o mode=755 dev /dev; mount -t tmpfs tmp /tmp; mount -t tmpfs run /run
+mkdir -p /dev/pts; mount -t devpts devpts /dev/pts
+mknod -m 666 /dev/null c 1 3; mknod /dev/kmsg c 1 11   # the stock kernel has no devtmpfs
+mdev -s
+exec </dev/null >/dev/kmsg 2>&1
+L() { echo "q3s: $*"; }
+arg() { tr ' ' '\n' < /proc/cmdline | sed -n "s/^$1=//p"; }
+own=$(arg q3s_storage)
+[ ! -e /etc/quest3 ] || own=   # Quest 3: RAM only, the headset's storage is never touched
+led() { for c in red green blue; do echo $([ $c = "$1" ] && echo 60 || echo 0) > /sys/class/leds/$c/brightness; done 2>/dev/null; }
+( sleep 120; grep -q configured /sys/class/udc/*/state || { L "no PC after 2 minutes, restarting"; reboot -f; }
+  sleep ${CONSOLE_SECONDS:-780}; [ -e /tmp/stay ] || { L "15 minutes over, restarting"; reboot -f; } ) & TIMER=$!
+
+echo 1 > /sys/class/firmware/timeout   # msm_drm asks for a panel file we do not have and would wait 60 s for it
+# The list stock recovery uses. It is not in dependency order, so go round until a pass loads nothing new.
+cd /lib/modules; left=$(cat modules.load.recovery); n=-1
+[ -e /etc/q3s ] && [ -z "$own" ] && left=$(grep -v ufs modules.load.recovery)
+if [ -e /etc/quest3 ]; then
+  [ -s modules.load.recovery ] || { L "no driver list from vendor_boot, using our own"; cp /etc/quest3-modules modules.load.recovery; }
+  left=$(grep -v ufs modules.load.recovery)
+  for m in dispcc0-anorak.ko tps65132-regulator.ko phy-msm-snps-hs.ko phy-msm-ssusb-qmp.ko dwc3-msm.ko pwm-tach-fan.ko msm_drm.ko; do
+    case " $(echo $left) " in *" $m "*) ;; *) left="$left $m" ;; esac
+  done
+fi
+# insmod ignores driver options on the kernel command line, and the bootloader names the panel there: without it msm_drm
+# sets up its default panel, not the one in this headset. The only other ones, qcom_dload_mode's, turn on crash dumps.
+panel=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^msm_drm\.//p')
+load() {
+  n=-1
+  while [ -n "$left" ] && [ "$n" != "$(echo $left | wc -w)" ]; do
+    n=$(echo $left | wc -w); again=""
+    for m in $left; do
+      o=""; [ $m = msm_drm.ko ] && o=$panel
+      insmod $m $o 2>/dev/null || again="$again $m"
+    done
+    left=$again
+  done
+}
+# Quest 3: the display driver looks for the panels' supply by its name. When that is not there yet it goes on without, and 30 s after
+# the start the kernel switches the supply off, because nobody uses it: both screens go dark. So the display driver comes last.
+if [ -e /etc/quest3 ]; then
+  left=$(echo " $(echo $left) " | sed 's/ msm_drm.ko / /'); load
+  i=0; until cat ${REGULATORS:-/sys/class/regulator}/*/name 2>/dev/null | grep -qx display_panel_vsp_en; do
+    i=$((i + 1)); [ $i -gt 50 ] && { L "the panels' supply is missing: the screens may go dark"; break; }; sleep 0.1
+  done
+  left="msm_drm.ko $left"
+fi
+load
+cd /; L "$(wc -l < /proc/modules) drivers loaded, not loaded:${left:- none}"
+now=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_time=//p' | tail -n 1)
+[ -z "$now" ] || { date -u -s @$((now + $(cut -d. -f1 /proc/uptime))) > /dev/null; L "clock from the PC: $(date -u)"; }
+led blue; sleep 2; mdev -s
+[ ! -e /etc/quest3 ] || for r in /sys/class/regulator/*; do
+  [ "$(cat $r/name)" = display_panel_vsp_en ] || continue
+  L "the panels' supply: $(cat $r/state), used by $(cat $r/num_users)"
+  # nobody has it after all: without its driver the kernel cannot switch it off either
+  [ "$(cat $r/num_users)" != 0 ] || { echo soc:display_panel_vsp_en > /sys/bus/platform/drivers/qti-reg-fixed-voltage/unbind; L "the panels' supply is left on"; }
+done
+
+M=/sys/bus/platform/devices/a600000.ssusb/mode
+i=0; while [ ! -e $M ] && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
+echo peripheral > $M
+i=0; while [ -z "$(ls /sys/class/udc)" ] && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
+UDC=$(ls /sys/class/udc | head -n 1)
+[ -n "$UDC" ] || { L "no USB controller"; led red; }
+mount -t configfs configfs /sys/kernel/config
+G=/sys/kernel/config/usb_gadget/g1
+mkdir -p $G/strings/0x409 $G/configs/c.1/strings/0x409 $G/functions/acm.usb0
+echo 0x1d6b > $G/idVendor; echo 0x0104 > $G/idProduct; echo 0x0200 > $G/bcdUSB; echo 0x02 > $G/bDeviceClass
+echo q3s-ramtest > $G/strings/0x409/serialnumber; echo "Quest 3S serial console" > $G/strings/0x409/product
+[ ! -e /etc/quest3 ] || { echo quest3-steamos > $G/strings/0x409/serialnumber; echo "Quest 3 SteamOS console" > $G/strings/0x409/product; }
+echo ACM > $G/configs/c.1/strings/0x409/configuration
+echo $([ -e /etc/quest3 ] && echo 900 || echo 500) > $G/configs/c.1/MaxPower   # the default of 2 mA keeps the charger at 100 mA: the battery ran down on the cable
+ln -s $G/functions/acm.usb0 $G/configs/c.1/
+if [ -e /etc/q3s ] || [ -e /etc/quest3 ]; then   # a network link next to it; another product number, or Windows keeps the driver for the console alone
+  N=$G/functions/ncm.usb0; mkdir $N; echo 02:51:33:53:00:01 > $N/dev_addr; echo 02:51:33:53:00:02 > $N/host_addr
+  echo 50 > $N/qmult   # 100 requests: with none left the kernel drops the timer that sends the last packets (patches/q3s-ncm-lost-timer.patch)
+  ln -s $N $G/configs/c.1/
+  echo 0xEF > $G/bDeviceClass; echo 2 > $G/bDeviceSubClass; echo 1 > $G/bDeviceProtocol; echo 0x0105 > $G/idProduct
+fi
+echo "$UDC" > $G/UDC && { L "serial console on $UDC"; led green; }
+mdev -s
+
+# The GPU, when the image has its drivers and firmware (our own kernel). After the console: it is not needed for that.
+mount -t debugfs debugfs /sys/kernel/debug
+if [ -e /lib/firmware/a740v3_sqe.fw ]; then
+  for m in nvmem_qfprom gpucc-anorak log_gpu_error msm_kgsl; do insmod /lib/modules/$m.ko; done
+  mdev -s; L "GPU: $(cat /sys/class/kgsl/kgsl-3d0/gpu_model || echo none)"
+fi
+
+# What stock Quest OS hides from a non-root shell: /tmp/report.tgz (over serial: base64 /tmp/report.tgz)
+if [ -e /etc/quest3 ] && [ ! -e /etc/q3s ]; then
+  qscreen -l > /tmp/panel.txt 2>&1
+  for e in /sys/class/input/event*; do IFS=: read -r a b < $e/dev; mknod /tmp/${e##*/} c $a $b; done
+  qscreen -r 180 -s 1 -c 60 -n 12 -e $(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_shift=//p' | tail -n 1) -T $(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_tilt=//p' | tail -n 1) -A > /tmp/qscreen.log 2>&1 &
+  ip link set lo up; ip link set usb0 up
+  q3serve usb0 10808 /bin/q3report &
+  L "report ready on usb0 port 10808"
+  sleep 4
+fi
+mkdir /tmp/report; cd /tmp/report
+cp /sys/firmware/fdt fdt.dtb
+for f in cmdline bootconfig modules interrupts iomem partitions; do cat /proc/$f > $f; done
+for f in /sys/class/drm/card*-*/modes /sys/class/drm/card*-*/status; do echo "== $f"; cat $f; done > drm.txt
+ls -lR /sys/class/udc /sys/class/typec /sys/class/drm /sys/class/leds /sys/class/remoteproc /sys/bus/spi/devices > sysfs.txt
+dmesg > dmesg.txt
+tar czf /tmp/report.tgz -C /tmp report; cd /
+
+# Valve's image has a btrfs feature of Linux 6.1, block-group-tree, that 5.10 can only read. SteamOS's own btrfstune takes it
+# out. Once: the PC keeps the change next to its image.
+writable_disk() {
+  [ $(($(dd if=/dev/nbd0 bs=1 skip=65716 count=1 2>/dev/null | od -An -tu1) & 8)) = 0 ] && return
+  R=/tmp/ro; T=/tmp/bt; mkdir -p $R $T/dev $T/proc $T/sys
+  mount -t btrfs -o ro /dev/nbd0 $R || { L "cannot read the disk"; return; }
+  for f in /usr/bin/btrfstune $(chroot $R ldd /usr/bin/btrfstune | grep -o '/[^ ]*'); do mkdir -p $T${f%/*}; cp -L $R$f $T$f; done
+  umount $R
+  for d in dev proc sys; do mount --bind /$d $T/$d; done
+  chroot $T /usr/bin/btrfstune --convert-from-block-group-tree /dev/nbd0 2>&1 | while read -r l; do L "btrfstune: $l"; done
+  for d in dev proc sys; do umount $T/$d; done; sync
+}
+
+# A disk from before pack_ramtest.py's rename(): the port's folders get their new names before its init looks for the settings
+# in them. steamos-root.sh does the rest.
+old_names() {
+  R=/tmp/rw; mkdir -p $R
+  mount -t btrfs -o noatime /dev/nbd0 $R || { L "cannot write the disk"; return; }
+  for o in $R/var/lib/q2 $R/var/log/q2 $R/usr/lib/q2 $R/usr/share/q2vr $R/usr/share/q2fw $R/usr/share/q2pcvr; do
+    n=${o%q2*}q3s${o##*q2}
+    [ -L $o ] || [ ! -d $o ] || { [ ! -e $n ] && mv $o $n && L "${o#$R} is ${n#$R} now"; } || L "${o#$R} was not moved"
+  done
+  for f in gpu_off tu ht_camera speaker; do [ ! -e $R/var/lib/q3s/q2$f ] || mv $R/var/lib/q3s/q2$f $R/var/lib/q3s/q3s$f; done
+  umount $R
+}
+
+steamos() {
+  # Wi-Fi, sound, cameras, video, SyncBoss, when the image has their firmware (--add). q3s-sound.service starts the ADSP.
+  if [ -e /lib/firmware/adsp.mdt ] || { [ -e /etc/quest3 ] && [ -d /lib/firmware/qca6490 ]; }; then
+    for m in $(cat /lib/modules/modules.load.late); do
+      grep -q quest3_basic=1 /proc/cmdline && grep -qx $m /etc/quest3-extra-modules && continue
+      insmod /lib/modules/$m || L "$m did not load"
+    done
+    mdev -s
+  fi
+  [ -x /bin/qscreen ] && /bin/qscreen $([ -e /etc/quest3 ] && echo -r 180 -e $(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_shift=//p' | tail -n 1) -T $(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_tilt=//p' | tail -n 1) || echo -r 270) -k > /tmp/qscreen.log 2>&1 &   # the log as text, until the desktop is ready (q3skms)
+  ip link set lo up; ip link set usb0 up
+  echo 1 > /proc/sys/kernel/panic_on_oops
+  if [ "$own" = run ]; then
+    kill $TIMER
+    sh /etc/q3s-storage lock || { L "SteamOS cannot start, to the boot menu in a minute"; sleep 60; q3nbd bootloader; }
+  else
+    L "SteamOS: waiting for tools/q3s_serve.py on the PC"
+    min=$(arg q3s_minutes)
+    q3nbd usb0 10809 ${min:-60} || { L "no disk"; return; }
+    kill $TIMER   # q3nbd restarts the headset from here on: when the PC or the cable is gone, or after q3s_minutes
+    writable_disk
+    old_names
+    case "$own" in
+      look) sh /etc/q3s-storage lock all || return ;;
+      copy) sh /etc/q3s-storage lock && sh /etc/q3s-storage copy && q3nbd bootloader; return ;;   # Quest OS must not start now
+    esac
+  fi
+  rm -f /usr/bin/qscreen /usr/bin/q3slogo /usr/bin/q3scharge /usr/share/q3smodules.tar.gz /usr/share/q3saudio.tar.gz   # for the Quest 2
+  export _Q2P_DONE=1   # it does not ask whether the power button or a charger started the headset
+  exec sh /init.q3s
+}
+[ -e /etc/q3s ] && { ( while :; do getty -L -n -l /bin/bash 115200 ttyGS0 xterm-256color; sleep 1; done ) & export CONSOLE=$!; steamos; wait; }
+
+while :; do
+  if [ -c /dev/ttyGS0 ]; then getty -L -n -l /bin/bash 115200 ttyGS0 xterm-256color; else mdev -s; sleep 2; fi
+done
