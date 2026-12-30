@@ -2062,7 +2062,7 @@ index f81fce2..da0d6d9 100644
  		infd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
  		if (infd < 0) { perror("/dev/kmsg"); return 1; }
 diff --git a/quest3s/hardware.sh b/quest3s/hardware.sh
-index 628410b..d217f80 100644
+index 628410b..384e21f 100644
 --- a/quest3s/hardware.sh
 +++ b/quest3s/hardware.sh
 @@ -1,5 +1,53 @@
@@ -2119,16 +2119,42 @@ index 628410b..d217f80 100644
  for p in /sys/devices/system/cpu/cpufreq/policy*; do echo schedutil > $p/scaling_governor; done   # it starts at full speed, always
  
  # Wi-Fi and Bluetooth are one chip. It starts with Bluetooth's half powered, and then the router does not confirm any of Wi-Fi's
-@@ -29,7 +77,10 @@ i=0; until nmcli -t -f DEVICE,STATE dev 2>/dev/null | grep -q '^wlan0:connected'
+@@ -29,7 +77,36 @@ i=0; until nmcli -t -f DEVICE,STATE dev 2>/dev/null | grep -q '^wlan0:connected'
  
  # What a PC's USB port gives; the charger starts at 100 mA. The ADSP makes this file, 17 s after the start. A wall charger agrees on more.
  u=/sys/class/power_supply/usb
 -[ "$(cat $u/online)" = 1 ] && [ "$(cat $u/input_current_limit)" -lt 500000 ] && echo 500000 > $u/input_current_limit
 +[ ! -e /opt/q3s/quest3 ] && [ "$(cat $u/online)" = 1 ] && [ "$(cat $u/input_current_limit)" -lt 500000 ] && echo 500000 > $u/input_current_limit
  
-+# Quest 3: off unless /var/lib/q3s/bluetooth exists.  The chip stopped answering in the middle of SteamVR, the driver made it write down its
-+# memory, and a second later the headset restarted (2026-12-30).
-+if [ -e /opt/q3s/quest3 ] && [ ! -e /var/lib/q3s/bluetooth ]; then echo "q3s-hardware: Bluetooth stays off (touch /var/lib/q3s/bluetooth turns it on at the next start)" > /dev/kmsg; exec sleep infinity; fi
++# Quest 3: on while /var/lib/q3s/bluetooth exists (the PC window's button).  The chip can stop answering when it is switched off and on; an
++# older kernel then crashed while it saved the chip's memory.  This one counts it (stalls), and only the chip is started again here.
++if [ -e /opt/q3s/quest3 ]; then
++  K() { echo "q3s-hardware: Bluetooth $*" > /dev/kmsg; }
++  F=/var/lib/q3s/bluetooth; H=/sys/kernel/debug/bluetooth/hci0; tries=0; p=""
++  mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug
++  off() { [ -z "$p" ] || { kill $p; wait $p; }; p=""; bt 1; }
++  ill() {
++    kill -0 $p 2>/dev/null || { why="lost its program"; return 0; }
++    [ "$(cat $H/ibs/stalls 2>/dev/null || echo 0)" = 0 ] || { why="stopped answering"; return 0; }
++    [ ! -d $H ] || [ -e $H/ibs/stalls ] || [ $(($(date +%s) - since)) -lt 40 ] || { why="did not start"; return 0; }
++    return 1
++  }
++  [ -e $F ] || K "is off (the PC window switches it on)"
++  while :; do
++    if [ ! -e $F ]; then [ -z "$p" ] || { off; K "is off"; }; tries=0; sleep 2; continue; fi
++    if [ -n "$p" ]; then
++      ill || { sleep 2; continue; }
++      off; tries=$((tries + 1))
++      [ $tries -lt 6 ] || { rm -f $F; K "$why again and again, it is off now"; continue; }
++      K "$why, starting it again ($tries)"; sleep 2
++    fi
++    grep -q adv_refused /proc/kallsyms || { rm -f $F; K "stays off: it needs the newer kernel (parts.zip, see README)"; continue; }
++    bt 0; sleep 1; since=$(date +%s)
++    /usr/bin/q3sbtattach /dev/ttyHS0 8 & p=$!
++    [ $tries != 0 ] || K "is on"
++    sleep 2
++  done
++fi
  bt 0; sleep 1
  exec /usr/bin/q3sbtattach /dev/ttyHS0 8
 diff --git a/quest3s/init-ramtest b/quest3s/init-ramtest
@@ -2363,7 +2389,7 @@ index 448c6bf..52fee99 100644
    for s in 30 60; do [ $((SECONDS-T0)) -lt $s ] || [ -d $O/${s}s ] || snapshot ${s}s; done
  done
 diff --git a/quest3s/remote.py b/quest3s/remote.py
-index 1d9226d..03899f5 100644
+index 1d9226d..afb131c 100644
 --- a/quest3s/remote.py
 +++ b/quest3s/remote.py
 @@ -3,6 +3,7 @@
@@ -2382,7 +2408,7 @@ index 1d9226d..03899f5 100644
  import sys
  import threading
  import time
-@@ -127,17 +129,92 @@ def pictures(link, x, desktop, wanted, state):
+@@ -127,17 +129,93 @@ def pictures(link, x, desktop, wanted, state):
          x.XCloseDisplay(changes.display)
  
  
@@ -2392,6 +2418,7 @@ index 1d9226d..03899f5 100644
 +           'eyes': ['/opt/q3s/room', 'eyes'], 'draw': ['/opt/q3s/room', 'draw'], 'tune': ['/opt/q3s/room', 'tune'],
 +           'aim': ['systemd-run', '--collect', '--unit', 'q3s-aim', '/opt/q3s/room', 'aim'],
 +           'level': ['/opt/q3s/room', 'level'],
++           'bluetooth': ['/bin/sh', '-c', 'f=/var/lib/q3s/bluetooth; [ -e $f ] && rm $f || touch $f'],
 +           'check': ['systemd-run', '--collect', '--unit', 'q3s-trackingtest', '/opt/q3s/tracking', 'check']}
 +
 +
@@ -2475,7 +2502,7 @@ index 1d9226d..03899f5 100644
              elif what == 'm':
                  xt.XTestFakeMotionEvent(display, -1, int(n[0]), int(n[1]), 0)
                  state['stale'] = True
-@@ -154,6 +231,7 @@ def serve(link, x, xt, display):
+@@ -154,6 +232,7 @@ def serve(link, x, xt, display):
      finally:
          state['gone'] = True
          wanted.release()

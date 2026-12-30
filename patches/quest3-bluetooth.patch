@@ -1,0 +1,193 @@
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -183,6 +183,7 @@
+ 	u64 rx_votes_off;
+ 	u64 votes_on;
+ 	u64 votes_off;
++	u32 stalls;
+ };
+ 
+ enum qca_speed_type {
+@@ -664,6 +665,7 @@
+ 	debugfs_create_u64("rx_votes_off", mode, ibs_dir, &qca->rx_votes_off);
+ 	debugfs_create_u64("votes_on", mode, ibs_dir, &qca->votes_on);
+ 	debugfs_create_u64("votes_off", mode, ibs_dir, &qca->votes_off);
++	debugfs_create_u32("stalls", mode, ibs_dir, &qca->stalls);
+ 	debugfs_create_u32("vote_on_ms", mode, ibs_dir, &qca->vote_on_ms);
+ 	debugfs_create_u32("vote_off_ms", mode, ibs_dir, &qca->vote_off_ms);
+ 
+@@ -1122,8 +1124,12 @@
+ 				    qca_memdump->received_dump,
+ 				    qca_memdump->ram_dump_size);
+ 			memdump_buf = qca_memdump->memdump_buf_head;
+-			dev_coredumpv(&hu->serdev->dev, memdump_buf,
+-				      qca_memdump->received_dump, GFP_KERNEL);
++			if (hu->serdev)
++				dev_coredumpv(&hu->serdev->dev, memdump_buf,
++					      qca_memdump->received_dump,
++					      GFP_KERNEL);
++			else
++				vfree(memdump_buf);
+ 			cancel_delayed_work(&qca->ctrl_memdump_timeout);
+ 			kfree(qca->qca_memdump);
+ 			qca->qca_memdump = NULL;
+@@ -1496,11 +1502,30 @@
+ 	clear_bit(QCA_MEMDUMP_COLLECTION, &qca->flags);
+ }
+ 
++/* Attached to a tty, only user space can switch the chip off and on: tell it. */
++static bool qca_stalled(struct hci_uart *hu, const char *why)
++{
++	struct qca_data *qca = hu->priv;
++
++	if (hu->serdev)
++		return false;
++
++	qca->stalls++;
++	bt_dev_err(hu->hdev, "%s: sleep states tx %u rx %u, clock votes tx %u rx %u, wake sent %llu received %llu, acks sent %llu received %llu, flags 0x%lx",
++		   why, qca->tx_ibs_state, qca->rx_ibs_state, qca->tx_vote,
++		   qca->rx_vote, qca->ibs_sent_wakes, qca->ibs_recv_wakes,
++		   qca->ibs_sent_wacks, qca->ibs_recv_wacks, qca->flags);
++	return true;
++}
++
+ static void qca_hw_error(struct hci_dev *hdev, u8 code)
+ {
+ 	struct hci_uart *hu = hci_get_drvdata(hdev);
+ 	struct qca_data *qca = hu->priv;
+ 
++	if (qca_stalled(hu, "the chip reported an error"))
++		return;
++
+ 	set_bit(QCA_SSR_TRIGGERED, &qca->flags);
+ 	set_bit(QCA_HW_ERROR_EVENT, &qca->flags);
+ 	bt_dev_info(hdev, "mem_dump_status: %d", qca->memdump_state);
+@@ -1550,6 +1575,9 @@
+ 	struct hci_uart *hu = hci_get_drvdata(hdev);
+ 	struct qca_data *qca = hu->priv;
+ 
++	if (qca_stalled(hu, "the chip did not answer"))
++		return;
++
+ 	set_bit(QCA_SSR_TRIGGERED, &qca->flags);
+ 	if (qca->memdump_state == QCA_MEMDUMP_IDLE) {
+ 		set_bit(QCA_MEMDUMP_COLLECTION, &qca->flags);
+--- a/net/bluetooth/mgmt.c
++++ b/net/bluetooth/mgmt.c
+@@ -1222,6 +1222,9 @@
+ 		goto failed;
+ 	}
+ 
++	bt_dev_info(hdev, "switched %s by %s", cp->val ? "on" : "off",
++		    current->comm);
++
+ 	cmd = mgmt_pending_add(sk, MGMT_OP_SET_POWERED, hdev, data, len);
+ 	if (!cmd) {
+ 		err = -ENOMEM;
+@@ -7397,7 +7400,11 @@
+ 	struct adv_info *adv_instance, *n;
+ 	u8 instance;
+ 
+-	bt_dev_dbg(hdev, "status %d", status);
++	if (status)
++		bt_dev_info(hdev, "advertisement refused by the chip: 0x%02x to command 0x%04x",
++			    status, opcode);
++	else
++		bt_dev_info(hdev, "advertising");
+ 
+ 	hci_dev_lock(hdev);
+ 
+@@ -7440,6 +7447,21 @@
+ 	hci_dev_unlock(hdev);
+ }
+ 
++static int adv_refused(struct sock *sk, struct hci_dev *hdev,
++		       struct mgmt_cp_add_advertising *cp, u16 data_len,
++		       const char *why)
++{
++	int len = min_t(int, data_len - sizeof(*cp), 64);
++
++	bt_dev_info(hdev, "advertisement refused, %s: instance %u of %u, flags 0x%x of 0x%x, %u + %u bytes: %*ph",
++		    why, cp->instance, hdev->le_num_of_adv_sets,
++		    __le32_to_cpu(cp->flags), get_supported_adv_flags(hdev),
++		    cp->adv_data_len, cp->scan_rsp_len, max(len, 0), cp->data);
++
++	return mgmt_cmd_status(sk, hdev->id, MGMT_OP_ADD_ADVERTISING,
++			       MGMT_STATUS_INVALID_PARAMS);
++}
++
+ static int add_advertising(struct sock *sk, struct hci_dev *hdev,
+ 			   void *data, u16 data_len)
+ {
+@@ -7471,12 +7493,10 @@
+ 				       MGMT_STATUS_NOT_SUPPORTED);
+ 
+ 	if (cp->instance < 1 || cp->instance > hdev->le_num_of_adv_sets)
+-		return mgmt_cmd_status(sk, hdev->id, MGMT_OP_ADD_ADVERTISING,
+-				       MGMT_STATUS_INVALID_PARAMS);
++		return adv_refused(sk, hdev, cp, data_len, "instance");
+ 
+ 	if (data_len != sizeof(*cp) + cp->adv_data_len + cp->scan_rsp_len)
+-		return mgmt_cmd_status(sk, hdev->id, MGMT_OP_ADD_ADVERTISING,
+-				       MGMT_STATUS_INVALID_PARAMS);
++		return adv_refused(sk, hdev, cp, data_len, "length");
+ 
+ 	flags = __le32_to_cpu(cp->flags);
+ 	timeout = __le16_to_cpu(cp->timeout);
+@@ -7489,8 +7509,7 @@
+ 	phy_flags = flags & MGMT_ADV_FLAG_SEC_MASK;
+ 	if (flags & ~supported_flags ||
+ 	    ((phy_flags && (phy_flags ^ (phy_flags & -phy_flags)))))
+-		return mgmt_cmd_status(sk, hdev->id, MGMT_OP_ADD_ADVERTISING,
+-				       MGMT_STATUS_INVALID_PARAMS);
++		return adv_refused(sk, hdev, cp, data_len, "flags");
+ 
+ 	hci_dev_lock(hdev);
+ 
+@@ -7508,11 +7527,14 @@
+ 		goto unlock;
+ 	}
+ 
+-	if (!tlv_data_is_valid(hdev, flags, cp->data, cp->adv_data_len, true) ||
+-	    !tlv_data_is_valid(hdev, flags, cp->data + cp->adv_data_len,
++	if (!tlv_data_is_valid(hdev, flags, cp->data, cp->adv_data_len, true)) {
++		err = adv_refused(sk, hdev, cp, data_len, "data");
++		goto unlock;
++	}
++
++	if (!tlv_data_is_valid(hdev, flags, cp->data + cp->adv_data_len,
+ 			       cp->scan_rsp_len, false)) {
+-		err = mgmt_cmd_status(sk, hdev->id, MGMT_OP_ADD_ADVERTISING,
+-				      MGMT_STATUS_INVALID_PARAMS);
++		err = adv_refused(sk, hdev, cp, data_len, "scan response");
+ 		goto unlock;
+ 	}
+ 
+--- a/net/bluetooth/hci_request.c
++++ b/net/bluetooth/hci_request.c
+@@ -1612,10 +1612,6 @@
+ 		else
+ 			len = create_default_scan_rsp_data(hdev, cp.data);
+ 
+-		if (hdev->scan_rsp_data_len == len &&
+-		    !memcmp(cp.data, hdev->scan_rsp_data, len))
+-			return;
+-
+ 		memcpy(hdev->scan_rsp_data, cp.data, sizeof(cp.data));
+ 		hdev->scan_rsp_data_len = len;
+ 
+@@ -1754,11 +1750,9 @@
+ 
+ 		len = create_instance_adv_data(hdev, instance, cp.data);
+ 
+-		/* There's nothing to do if the data hasn't changed */
+-		if (hdev->adv_data_len == len &&
+-		    memcmp(cp.data, hdev->adv_data, len) == 0)
+-			return;
+-
++		/* A set that was removed and added again has no data in the
++		 * controller, also when it is the same as before.
++		 */
+ 		memcpy(hdev->adv_data, cp.data, sizeof(cp.data));
+ 		hdev->adv_data_len = len;
+ 

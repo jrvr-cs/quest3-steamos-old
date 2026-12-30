@@ -43,8 +43,8 @@ The LED in the test: blue means the kernel started, green means USB is up, red m
 | Display | Ported to the Quest 3's two 2064x2208 panels. Confirmed in the test: both eyes see one level picture with shift 144 and tilt 21.0 (the panels are mounted at an angle). SteamOS's desktop uses the same correction and shows in the lenses |
 | Lens correction | Meta's own numbers for the Quest 3, from its `xrs-hmdconfig` file. They reproduce its stated field of view (54 degrees outward, 40 inward) with the panels' tilt of 21 degrees. The desktop and SteamVR use the same |
 | GPU | Works for Steam: Vulkan on Turnip (Adreno 740v3). The lens correction uses it too, about 6.5 ms a frame |
-| SteamOS desktop and Steam | Start. Steam's sign-in screen appears; nobody has signed in yet |
-| Wi-Fi, Bluetooth | Wi-Fi connects and reaches the internet. Bluetooth is off: its chip stopped answering during SteamVR and the headset restarted about a second later. `touch /var/lib/q3s/bluetooth` turns it on at the next start |
+| SteamOS desktop and Steam | Start. Signing in with the QR code on the desktop and the Steam app on a phone works |
+| Wi-Fi, Bluetooth | Wi-Fi connects and reaches the internet. Bluetooth is off until **Bluetooth on / off** in the PC window switches it on, see below |
 | Charging | Works, but a PC port often gives less than SteamOS uses (about 9 W), and then the battery drains while plugged in. SteamOS shows "discharging" for that reason. A USB 2 port or cable is limited to 500 mA, USB 3 to 900 mA; a USB-C port with a C-to-C cable can give more. The window of `5-boot-steamos.bat` shows the battery once a minute |
 | Speakers | PipeWire uses the Quest 3 speakers by default. A fresh RAM boot registered the audio DSP service and accepted every buffer in a speaker playback test. The speakers' temperature cannot be read here, so a limiter (`src/android/loud.h`) keeps peaks at 25% and the average over about 2 seconds at 10% of full level, and lifts quiet sounds |
 | Headphone socket | Written, not tried yet: sound moves to it when something is plugged in, at half of full level |
@@ -93,6 +93,14 @@ SteamVR has to guess where your head will be when a picture lights up, and that 
 ### Screens going dark
 
 If both screens went dark about half a minute after the start: the display driver sometimes started before the supply of the panels was there and went on without it, and the kernel then switched that supply off as unused. The display driver now waits for it. The log says `the panels' supply: enabled, used by 1`.
+
+### Bluetooth
+
+**Bluetooth on / off** in the PC window switches it, and SteamOS keeps the choice. It needs the kernel with `patches/quest3-bluetooth.patch`: with an older one it stays off, because a chip that stopped answering made that kernel crash and the headset restart. Now only the chip is started again, up to 5 times, and the log says why.
+
+The Steam app on the phone finds the headset through a Bluetooth advertisement while Steam shows its sign-in page. The kernel log says `advertising` when the chip has taken it, or `advertisement refused` with the reason. Not tried yet.
+
+To get a kernel that GitHub built: open the newest successful run under Actions, download `parts` at the bottom of its page, and put the files in it into the folder `parts`, over the old ones.
 
 ### Size of SteamOS's disk
 

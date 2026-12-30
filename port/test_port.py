@@ -1194,6 +1194,51 @@ def test_panel_supply():
     assert init.index("grep -qx display_panel_vsp_en") < init.index('left="msm_drm.ko $left"') < init.index("serial console")
 
 
+def test_bluetooth_switch():
+    text = steamos_files()["etc/q3s-hardware"][0].decode()
+    part = text[text.index("  K() { echo"):text.index("bt 0; sleep 1\nexec")].rsplit("fi\n", 1)[0]
+    with tempfile.TemporaryDirectory() as room:
+        symbols, switch, chip = Path(room, "kallsyms"), Path(room, "on"), Path(room, "debug/bluetooth/hci0")
+        symbols.write_text("0 t other\n")
+        Path(room, "attach").write_text(f"#!/bin/sh\necho attach >> {room}/calls\nmkdir -p {chip}/ibs; echo 0 > {chip}/ibs/stalls\nexec sleep 100\n")
+        Path(room, "attach").chmod(0o755)
+        for a, b in (("> /dev/kmsg", f">> {room}/log"), ("/var/lib/q3s/bluetooth", str(switch)), ("/sys/kernel/debug", f"{room}/debug"),
+                     ("/proc/kallsyms", str(symbols)), ("/usr/bin/q3sbtattach /dev/ttyHS0 8", f"{room}/attach"), ("mountpoint -q", "true"), ("sleep 2", "sleep 0.05"), ("sleep 1;", "")):
+            assert a in part, a
+            part = part.replace(a, b)
+        said = lambda: Path(room, "log").read_text()
+
+        def until(true):
+            end = time.time() + 10
+            while not true():
+                assert time.time() < end, said()
+                time.sleep(0.02)
+
+        run = subprocess.Popen(["bash", "-c", f"bt() {{ echo bt $1 >> {room}/calls; }}\n" + part], start_new_session=True, stderr=subprocess.DEVNULL)
+        try:
+            until(lambda: Path(room, "log").exists() and "is off" in said())
+            switch.touch()
+            until(lambda: "newer kernel" in said() and not switch.exists())
+            symbols.write_text("0 t adv_refused\n")
+            switch.touch()
+            until(lambda: "is on" in said() and Path(chip, "ibs/stalls").exists())
+            calls = lambda: Path(room, "calls").read_text().split("\n")
+            Path(chip, "ibs/stalls").write_text("1\n")
+            until(lambda: "stopped answering, starting it again (1)" in said() and calls().count("attach") == 2)
+            assert "bt 1" in calls()
+            time.sleep(0.5)
+            assert "again (2)" not in said()
+            switch.unlink()
+            until(lambda: said().count("is off") == 2)
+            Path(room, "attach").write_text(f"#!/bin/sh\necho attach >> {room}/calls\n")
+            switch.touch()
+            until(lambda: "again and again" in said() and not switch.exists())
+        finally:
+            os.killpg(run.pid, 9)
+            run.wait()
+    assert "'bluetooth': ['/bin/sh'" in steamos_files()["etc/q3s-remote"][0].decode()
+
+
 def test_direct_start():
     with tempfile.TemporaryDirectory() as d:
         assert "q3s_vrauto" not in make_image.COMMAND["steamos"]
