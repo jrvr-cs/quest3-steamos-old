@@ -118,6 +118,20 @@ look() {
 	rm -f "$d/room.jpg"
 }
 
+check() {
+	local d
+	case $(cat /tmp/q3svr/state 2>/dev/null) in running) ;; *) say "start SteamVR first"; return ;; esac
+	systemctl is-active -q q3s-meta || { say "the check needs position tracking, and it does not run"; return; }
+	d=$(ls -dt $LOGS/island-* | head -n 1)
+	rm -rf $RUN/check; mkdir -p $RUN/check
+	say "checking the picture: put the headset on and follow the text in it, 2 minutes"
+	python3 -u $H/meta/q3check $RUN/check 2>&1 | tee $RUN/check/log.txt | while IFS= read -r l; do say "$l"; done
+	rm -rf "$d/check"; cp -r $RUN/check "$d/"
+	say "sending the report to the PC"
+	report && say "done"
+	rm -rf "$d/check"
+}
+
 try() {
 	exec 9> $RUN/tracking.lock
 	case $(cat /tmp/q3svr/state 2>/dev/null) in running|starting) say "stop SteamVR first"; return ;; esac
@@ -153,5 +167,6 @@ case ${1:-} in
 	live) live ;;
 	start) [ ! -e /var/lib/q3s/metatracking ] || systemctl start q3s-tracking ;;
 	look) look ;;
-	*) echo "usage: tracking drivers|files|test|start|live|look|rotation start|stop"; exit 2 ;;
+	check) check ;;
+	*) echo "usage: tracking drivers|files|test|start|live|look|check|rotation start|stop"; exit 2 ;;
 esac

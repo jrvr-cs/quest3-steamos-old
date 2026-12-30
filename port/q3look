@@ -30,14 +30,14 @@ def judge(w, h, pixels):
     return light, colour, halves
 
 
-def jpeg(w, h, pixels, path):
+def jpeg(w, h, pixels, path, quality=75):
     lib = ctypes.CDLL("libturbojpeg.so.0")
     lib.tjInitCompress.restype = ctypes.c_void_p
     lib.tjBufSize.restype = ctypes.c_ulong
     lib.tjCompress2.argtypes = (ctypes.c_void_p, ctypes.c_char_p, *[ctypes.c_int] * 4, ctypes.c_void_p, ctypes.c_void_p, *[ctypes.c_int] * 3)
-    out = ctypes.create_string_buffer(lib.tjBufSize(w, h, 2))
+    out = ctypes.create_string_buffer(lib.tjBufSize(w, h, 0))
     at, size = ctypes.c_void_p(ctypes.addressof(out)), ctypes.c_ulong(len(out))
-    if lib.tjCompress2(lib.tjInitCompress(), pixels, w, w * 4, h, 3, ctypes.byref(at), ctypes.byref(size), 2, 75, 1024):
+    if lib.tjCompress2(lib.tjInitCompress(), pixels, w, w * 4, h, 3, ctypes.byref(at), ctypes.byref(size), 2 if quality < 90 else 0, quality, 1024):
         raise OSError("no JPEG")
     with open(path, "wb") as f:
         f.write(out.raw[:size.value])

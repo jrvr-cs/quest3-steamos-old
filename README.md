@@ -86,6 +86,10 @@ What you see has to be drawn for the place where your head will be when the pict
 
 SteamVR has to guess where your head will be when a picture lights up, and that guess is wrong whenever a movement starts or stops. The layer measures how long that takes (about 26 ms), and the driver guesses place and direction for that moment. Then the layer turns every finished picture once more, using the newest head position and the time at which this picture will really light up. It corrects turning only, not leaning. **Late aiming on / off** in the PC window switches it and restarts SteamVR, to compare; `/var/lib/q3s/tw` with `0` in it means off. The window of `5-boot-steamos.bat` shows its numbers every 20 seconds (`q3s-room: pictures in 10 s`, and `guesses in 10 s` for how far the head was from where it was expected).
 
+### Check the picture
+
+**Check the picture** in the PC window runs for 2 minutes while SteamVR and position tracking run. It shows five dots, saves the finished pictures as they go to the panels together with the head's position, and compares the speed of four graphics settings with and without the room view. The report goes to `logs` on the PC. The room itself is never in it, but whatever SteamVR shows is.
+
 ### After a sudden restart
 
 Let the headset start Quest OS and run `5-boot-steamos.bat` again without restarting it in between. Before it goes to the bootloader, the program copies the reason for the last restart, and the last kernel messages if the headset kept them, to `logs` (`last-restart`).

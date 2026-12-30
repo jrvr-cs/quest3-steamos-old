@@ -14,7 +14,9 @@ ICD = "/opt/q2gpu/share/vulkan/icd.d/freedreno_icd.aarch64.json"
 MAGIC = 0x59453351
 HEAD = 4096
 KEY = b"quest3.room"
-NOTICE = "/run/q3s/notice"
+NOTICE, PATTERN, STILL = "/run/q3s/notice", "/run/q3s/pattern", "/run/q3s/still"
+PLACED = "/dev/shm/q3pattern"
+BOARD, BOARD_WIDTH, BOARD_AWAY, APART, DOT = 1024, 2.0, 1.5, 0.75, 0.025
 PAPER = 1024, 384
 READING = (0.0, -0.12, -1.1)
 WIDTH, CENTRE = 4.2, (0.0, 1.35 - 4.2 / 1152 * 944 / 2, -1.5)
@@ -158,6 +160,65 @@ class Notice:
         o.check(o.show(self.handle))
 
 
+def dots():
+    data = bytearray(b"\x10\x08\x08\xff" * (BOARD * BOARD))
+    size = BOARD / BOARD_WIDTH
+    for x, y, colour in ((0, 0, b"\xff\xff\xff\xff"), (-APART, 0, b"\x20\x20\xff\xff"), (APART, 0, b"\x20\xff\x20\xff"), (0, APART, b"\xff\x40\x20\xff"), (0, -APART, b"\x20\xff\xff\xff")):
+        cx, cy, r = BOARD / 2 + x * size, BOARD / 2 - y * size, DOT * size
+        for row in range(int(cy - r), int(cy + r) + 1):
+            half = math.sqrt(max(r * r - (row + 0.5 - cy) ** 2, 0))
+            a, b = round(cx - half), round(cx + half)
+            data[(row * BOARD + a) * 4:(row * BOARD + b) * 4] = colour * (b - a)
+    return bytes(data)
+
+
+def level(q, p):
+    x, _, z = turned(q, (0, 0, -1))
+    n = math.hypot(x, z) or 1.0
+    c_, s = -z / n, -x / n
+    return [c_, 0, s, p[0] - s * BOARD_AWAY, 0, 1, 0, p[1], -s, 0, c_, p[2] - c_ * BOARD_AWAY]
+
+
+class Pattern:
+    def __init__(self, overlay, path=PATTERN):
+        self.overlay, self.path, self.mode, self.handle, self.image = overlay, path, "", None, None
+
+    def step(self, pose):
+        try:
+            with open(self.path) as f:
+                mode = f.read().strip()
+        except OSError:
+            mode = ""
+        if mode == self.mode:
+            return
+        o = self.overlay
+        if not mode:
+            o.hide(self.handle)
+            self.mode = mode
+            return
+        if mode == "world" and not pose:
+            return
+        self.mode = mode
+        if self.handle is None:
+            self.handle = u64()
+            o.check(o.fn(1, u32, c.c_char_p, c.c_char_p, ptr)(KEY + b".pattern", b"Pattern", c.byref(self.handle)))
+            o.check(o.fn(22, u32, u64, c.c_float)(self.handle, BOARD_WIDTH))
+            o.fn(20, u32, u64, u32)(self.handle, 90)
+            data = (u64 * 8)()
+            o.check(o.create(2, BOARD, BOARD, data))
+            self.image = data, (u64 * 2)(c.addressof(data), 2)
+            o.check(o.update(2, dots(), BOARD * 4))
+            o.check(o.texture(self.handle, self.image[1]))
+        if mode == "world":
+            m = level(*pose)
+            o.check(o.place(self.handle, RAW_SPACE, (c.c_float * 12)(*m)))
+            with open(PLACED, "w") as f:
+                f.write(" ".join(f"{v:.6f}" for v in m))
+        else:
+            o.check(o.follow(self.handle, 0, (c.c_float * 12)(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -BOARD_AWAY)))
+        o.check(o.show(self.handle))
+
+
 class Overlay:
     def __init__(self):
         lib = c.CDLL("/opt/steamvr/bin/linuxarm64/libopenvr_api.so")
@@ -221,7 +282,7 @@ def steamvr():
 
 
 def main():
-    pictures, poses, overlay, notice = Pictures(), Poses(), None, None
+    pictures, poses, overlay, notice, pattern = Pictures(), Poses(), None, None, None
     looked = said = read = 0.0
     drawn = 0
     print("room view: waiting for the cameras")
@@ -237,14 +298,17 @@ def main():
                 time.sleep(1)
                 continue
             overlay = Overlay()
-            notice = Notice(overlay)
+            notice, pattern = Notice(overlay), Pattern(overlay)
             print("room view: connected to SteamVR")
         if now - read > 0.1:
             read = now
             notice.step()
+            pattern.step(poses.at(now))
         poses.note()
         new = pictures.next()
-        if new:
+        if new and os.path.exists(STILL):
+            time.sleep(0.004)
+        elif new:
             w, h, at, when = new
             overlay.draw(c.addressof(c.c_char.from_buffer(pictures.map, at)), w, h, poses.at(when))
             drawn += 1

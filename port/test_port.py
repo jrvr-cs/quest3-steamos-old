@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import json
 import threading
 import time
 import types
@@ -983,6 +984,60 @@ def test_late_aiming():
         assert value() == "1"
         Path(room, "tw").write_text("0\n")
         assert value() == "0"
+
+
+def test_picture_check():
+    q3view = program("q3view")
+    sys.modules["q3look"] = q3look = program("q3look")
+    q3check = program("q3check")
+    board = q3view.dots()
+    assert len(board) == 1024 * 1024 * 4
+    at = lambda x, y: board[(y * 1024 + x) * 4:(y * 1024 + x) * 4 + 3]
+    assert at(512, 512) == b"\xff\xff\xff" and at(128, 512) == b"\x20\x20\xff" and at(896, 512) == b"\x20\xff\x20" and at(512, 128) == b"\xff\x40\x20" and at(512, 896) == b"\x20\xff\xff" and at(300, 300) == b"\x10\x08\x08"
+    a = 0.4
+    m = q3view.level((math.cos(a / 2), 0, math.sin(a / 2), 0), (1, 2, 3))
+    ahead = q3view.turned((math.cos(a / 2), 0, math.sin(a / 2), 0), (0, 0, -1.5))
+    assert all(abs(m[4 * i + 3] - (1, 2, 3)[i] - ahead[i]) < 1e-9 for i in range(3)) and abs(m[0] - math.cos(a)) < 1e-9 and abs(m[2] - math.sin(a)) < 1e-9
+    with tempfile.TemporaryDirectory() as room:
+        for name in ("POSE", "WARP", "ASK", "PATTERN", "STILL", "EYES", "NOTICE", "OPTIONS"):
+            setattr(q3check, name, f"{room}/{name}")
+        q3check.SHOT = f"{room}/shot%d"
+        source = Path(PROJECT / "port/q3check").read_text()
+        q3check.__dict__["open"] = lambda p, *a, **k: open(f"{room}/place" if p == "/dev/shm/q3pattern" else p, *a, **k)
+        Path(room, "place").write_text("1 0 0 0 0 1 0 1.6 0 0 1 -1.5")
+        Path(room, "POSE").write_bytes(pose(3, (0.1, 1.5, 0.2)).ljust(4096, b"\0"))
+        Path(room, "WARP").write_bytes(bytes(32) + struct.pack("<2dQ", 0.037, 8.5, 1000) + bytes(4040))
+        q3look.jpeg = lambda w, h, pixels, path, quality=75: Path(path).write_bytes(b"x" * (len(pixels) == w * h * 4))
+        seen, going = [], [True]
+        def layer():
+            while going[0]:
+                if os.path.exists(f"{room}/ASK"):
+                    n = Path(room, "ASK").read_text()
+                    if n:
+                        os.unlink(f"{room}/ASK")
+                        seen.append((n, Path(room, "PATTERN").read_text() if os.path.exists(f"{room}/PATTERN") else ""))
+                        data = struct.pack("<5I", q3check.MAGIC, 8, 4, 2, 1).ljust(24, b"\0") + struct.pack("<8d", 5.0, 1, 0, 0, 0, 0.1, 1.5, 0.2) + bytes(8) + struct.pack("<9f", 1, 0, 0, 0, 1, 0, 0, 0, 1)
+                        Path(room, "part").write_bytes(data.ljust(256, b"\0") + bytes(8 * 4 * 4))
+                        os.rename(f"{room}/part", f"{room}/shot{n}")
+                time.sleep(0.002)
+        thread = threading.Thread(target=layer)
+        thread.start()
+        q3check.time = types.SimpleNamespace(monotonic=time.monotonic, sleep=lambda s: time.sleep(s / 50))
+        speed = q3check.speed
+        q3check.speed = lambda s: speed(0.2)
+        folder = Path(room, "out")
+        folder.mkdir()
+        try:
+            q3check.main(str(folder))
+        finally:
+            going[0] = False
+            thread.join()
+        result = json.loads((folder / "check.json").read_text())
+        assert len(result["shots"]) == 22 and all(s and s["ok"] and s["q"] == [1, 0, 0, 0] and s["p"][1] == 1.5 and s["turn"][8] == 1 for s in result["shots"]), result["shots"][:2]
+        assert [p for _, p in seen].count("world") == 16 and len(result["speeds"]) == 9 and result["speeds"][0]["gpu"] == 8.5
+        assert len((folder / "head.txt").read_text().splitlines()) > 20 and (folder / "picture21.jpg").stat().st_size == 1
+        assert not any(os.path.exists(f"{room}/{n}") for n in ("ASK", "PATTERN", "STILL", "EYES")) and Path(room, "OPTIONS").read_text().strip() == "nobin,flushall"
+        assert "/run/q3s" in source
 
 
 def test_last_words():
