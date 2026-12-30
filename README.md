@@ -44,7 +44,7 @@ The LED in the test: blue means the kernel started, green means USB is up, red m
 | Lens correction | Meta's own numbers for the Quest 3, from its `xrs-hmdconfig` file. They reproduce its stated field of view (54 degrees outward, 40 inward) with the panels' tilt of 21 degrees. The desktop and SteamVR use the same |
 | GPU | Works for Steam: Vulkan on Turnip (Adreno 740v3). The lens correction uses it too, about 6.5 ms a frame |
 | SteamOS desktop and Steam | Start. Steam's sign-in screen appears; nobody has signed in yet |
-| Wi-Fi, Bluetooth | Wi-Fi connects and reaches the internet. Bluetooth starts; nothing paired with it yet |
+| Wi-Fi, Bluetooth | Wi-Fi connects and reaches the internet. Bluetooth is off: its chip stopped answering during SteamVR and the headset restarted about a second later. `touch /var/lib/q3s/bluetooth` turns it on at the next start |
 | Charging | Works, but a PC port often gives less than SteamOS uses (about 9 W), and then the battery drains while plugged in. SteamOS shows "discharging" for that reason. A USB 2 port or cable is limited to 500 mA, USB 3 to 900 mA; a USB-C port with a C-to-C cable can give more. The window of `5-boot-steamos.bat` shows the battery once a minute |
 | Speakers | PipeWire uses the Quest 3 speakers by default. A fresh RAM boot registered the audio DSP service and accepted every buffer in a speaker playback test. The speakers' temperature cannot be read here, so a limiter (`src/android/loud.h`) keeps peaks at 25% and the average over about 2 seconds at 10% of full level, and lifts quiet sounds |
 | Headphone socket | Written, not tried yet: sound moves to it when something is plugged in, at half of full level |
@@ -54,7 +54,8 @@ The LED in the test: blue means the kernel started, green means USB is up, red m
 | Controllers | Buttons work, and both are tracked |
 | Position tracking, tracking cameras | Works: about 800 head positions a second, 2 ms old, all four tracking cameras deliver. Meta's position is the point between the eyes, unlike on some Quest 2 versions, so nothing is added to it. It starts together with SteamOS and starts again by itself, up to three times, if it stops |
 | Boundary | Written, not tried yet: 2 x 2 m around you, or the edge that you draw. It does not know walls or furniture |
-| Colour cameras | Written, not tried yet: a view of the room in SteamVR. The 3S port suspects them of sudden restarts, so they are off until you switch them on |
+| Late aiming | Written, not tried on the headset yet: every finished SteamVR picture is turned to the newest head position just before it is shown, and a missed picture is replaced by the last one, turned. In a simulation of quick head turns the average (RMS) error fell from about 2 degrees to 0.2 |
+| Colour cameras | Work: a view of the room in SteamVR, upright, in the right size and with the right colours. The headset restarted 35 seconds after they were first switched on; the cause is not certain (see Bluetooth). They now use about a third of the processor time and slow down when the headset is busy |
 | Depth sensor | Not ported |
 
 SteamOS restarts the headset into Quest OS after 3 hours, when the cable is unplugged, or when the PC stops answering.
@@ -80,6 +81,14 @@ Firmware updates are blocked three times during this: the kernel refuses the com
 ### Tune the tracking
 
 What you see has to be drawn for the place where your head will be when the picture lights up, about 37 ms later. **Tune the tracking** in the PC window corrects what is left: look at something near you in SteamVR, shake your head, and move the right thumbstick up or down until the thing stands still. Press A to keep it. The value is in `/var/lib/q3s/lookahead`, in milliseconds, and counts for the controllers too.
+
+### Late aiming
+
+SteamVR has to guess where your head will be 37 ms later, and that guess is wrong whenever a movement starts or stops. The display layer turns every finished picture once more, using the newest head position and the time at which this picture will really light up. It corrects turning only, not leaning. **Late aiming on / off** in the PC window switches it and restarts SteamVR, to compare; `/var/lib/q3s/tw` with `0` in it means off. The window of `5-boot-steamos.bat` shows its numbers every 20 seconds (`q3s-room: pictures in 10 s`).
+
+### After a sudden restart
+
+Let the headset start Quest OS and run `5-boot-steamos.bat` again without restarting it in between. Before it goes to the bootloader, the program copies the reason for the last restart, and the last kernel messages if the headset kept them, to `logs` (`last-restart`).
 
 ### Boundary
 

@@ -1146,7 +1146,7 @@ index e5b1066..e2c60be 100644
  	int r = real(handle, options);
  	if (!r && known) *skip = 1;
 diff --git a/image/src/layer/q2vrdisplay.c b/image/src/layer/q2vrdisplay.c
-index cfe83a1..47ae1d3 100644
+index cfe83a1..556316f 100644
 --- a/image/src/layer/q2vrdisplay.c
 +++ b/image/src/layer/q2vrdisplay.c
 @@ -231,6 +231,7 @@ static qthread g_vbthr;
@@ -1263,8 +1263,8 @@ index cfe83a1..47ae1d3 100644
 +	int64_t P = (int64_t)g_panel_P, e = (int64_t)(ft - c->kflip[k]);
 +	if (!c->kflip[k]) return;
 +	c->kvn++;
-+	if (e > P / 2) { c->kvlate++; if (c->kmargin < 6000000) c->kmargin += 100000; }
-+	else { if (e < -P / 2) c->kvsoon++; else c->kvtime++; if (c->kmargin > 500000) c->kmargin -= e < -P / 2 ? 100000 : 10000; }
++	if (e > P / 2) { c->kvlate++; if (c->kmargin < 12000000) c->kmargin += 100000; }
++	else { if (e < -P / 2) c->kvsoon++; else c->kvtime++; if (c->kmargin > 500000) c->kmargin -= e < -P / 2 ? 100000 : 3000; }
 +}
 +static void tw_pose_l(struct swapchain *c, uint32_t i, int kk, int again)
  {
@@ -2021,7 +2021,7 @@ index 448c6bf..52fee99 100644
    for s in 30 60; do [ $((SECONDS-T0)) -lt $s ] || [ -d $O/${s}s ] || snapshot ${s}s; done
  done
 diff --git a/quest3s/remote.py b/quest3s/remote.py
-index 1d9226d..7c556ba 100644
+index 1d9226d..d6c8986 100644
 --- a/quest3s/remote.py
 +++ b/quest3s/remote.py
 @@ -3,6 +3,7 @@
@@ -2040,14 +2040,15 @@ index 1d9226d..7c556ba 100644
  import sys
  import threading
  import time
-@@ -127,17 +129,89 @@ def pictures(link, x, desktop, wanted, state):
+@@ -127,17 +129,90 @@ def pictures(link, x, desktop, wanted, state):
          x.XCloseDisplay(changes.display)
  
  
 +ACTIONS = {'vr': ['/usr/bin/q3svr', 'toggle'], 'centre': ['/bin/sh', '-c', '/usr/bin/q3sheadtrack recenter; ! systemctl is-active -q q3s-meta || touch /run/q2metarecenter'],   # the buttons below the picture (Quest 3)
 +           'tracking': ['systemd-run', '--collect', '--unit', 'q3s-trackingtest', '/opt/q3s/tracking', 'test'],
 +           'look': ['systemd-run', '--collect', '--unit', 'q3s-trackingtest', '/opt/q3s/tracking', 'look'],
-+           'eyes': ['/opt/q3s/room', 'eyes'], 'draw': ['/opt/q3s/room', 'draw'], 'tune': ['/opt/q3s/room', 'tune']}
++           'eyes': ['/opt/q3s/room', 'eyes'], 'draw': ['/opt/q3s/room', 'draw'], 'tune': ['/opt/q3s/room', 'tune'],
++           'aim': ['systemd-run', '--collect', '--unit', 'q3s-aim', '/opt/q3s/room', 'aim']}
 +
 +
 +class Pointer:
@@ -2130,7 +2131,7 @@ index 1d9226d..7c556ba 100644
              elif what == 'm':
                  xt.XTestFakeMotionEvent(display, -1, int(n[0]), int(n[1]), 0)
                  state['stale'] = True
-@@ -154,6 +228,7 @@ def serve(link, x, xt, display):
+@@ -154,6 +229,7 @@ def serve(link, x, xt, display):
      finally:
          state['gone'] = True
          wanted.release()

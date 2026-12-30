@@ -320,7 +320,7 @@ def test_display_service():
         assert old != source
         panel, answer, buffers, frames, log = run_display_service(old, room)
         assert answer == b"NOVR\n" and panel.refused and panel.modesets == 1
-    with tempfile.TemporaryDirectory() as room:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as room:
         panel, answer, buffers, frames, log = run_display_service(source, room)
         assert answer.startswith(b"VRBUF 4 4128 2208 16512 ") and buffers == 4, answer
         assert frames == [[b"D", b"%d" % n] for n in (0, 1, 2, 3, 0)], frames
@@ -958,6 +958,48 @@ esac
         assert "position tracking works after" in out.stdout and "tracking ENDED" in out.stdout
         Path(room, "lib/metatracking").unlink()
         assert "Test position tracking" in subprocess.run(["bash", f"{room}/tracking", "live"], capture_output=True, text=True, timeout=30).stdout
+
+
+def test_late_aiming():
+    q3room = program("q3room")
+    with tempfile.TemporaryDirectory() as room:
+        q3room.LATE, q3room.STATE = f"{room}/tw", f"{room}/state"
+        said = []
+        q3room.say = said.append
+        q3room.late()
+        assert Path(room, "tw").read_text().strip() == "0"
+        q3room.late()
+        assert not Path(room, "tw").exists() and len(said) == 2
+        Path(room, "aim").write_text("900 pictures\n")
+        assert q3room.aimed("", f"{room}/aim") == "900 pictures" and len(said) == 3
+        assert q3room.aimed("900 pictures", f"{room}/aim") == "900 pictures" and len(said) == 3
+        assert q3room.aimed("x", f"{room}/none") == "x"
+    script = next(d for d, _ in steamos_files().values() if b"export Q2VR_TW=" in d or b"export Q3SVR_TW=" in d).decode()
+    line = re.search(r"export \w+_TW=(\$\(.*?\))   #", script)[1]
+    with tempfile.TemporaryDirectory() as room:
+        value = lambda: subprocess.run(["bash", "-c", "echo " + line.replace("/var/lib/q3s", room).replace("/opt/q3s", room)], capture_output=True, text=True).stdout.strip()
+        assert value() == "0"
+        Path(room, "quest3").touch()
+        assert value() == "1"
+        Path(room, "tw").write_text("0\n")
+        assert value() == "0"
+
+
+def test_last_words():
+    asked = []
+    keep = boot.run, boot.new_log
+    with tempfile.TemporaryDirectory() as room:
+        try:
+            boot.new_log = lambda name: Path(room)
+            boot.run = lambda cmd, timeout=30: (asked.append(cmd), (0, "== /sys/fs/pstore/console-ramoops-0\nPanic\nro.serialno: ABC123\n"))[1]
+            assert boot.last_words("adb", "S") == Path(room)
+            text = Path(room, "last-restart.txt").read_text()
+            assert "Panic" in text and "ABC123" not in text
+            boot.run = lambda cmd, timeout=30: (124, "")
+            assert boot.last_words("adb", "S") is None
+        finally:
+            boot.run, boot.new_log = keep
+    assert asked[0][:4] == ["adb", "-s", "S", "shell"] and not re.search(r"\b(rm|dd|mv|reboot|mount)\b|>\s*/", asked[0][4])
 
 
 def test_direct_start():

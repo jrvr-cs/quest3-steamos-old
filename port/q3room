@@ -2,13 +2,14 @@
 import math
 import os
 import struct
+import subprocess
 import sys
 import time
 
 POSE, BUTTONS, HAPTIC, AREA = "/dev/shm/q2pose", "/dev/shm/q2ctl", "/dev/shm/q2haptic", "/dev/shm/q3area"
 EYES, DRAW, TUNE, FLOOR, NOTICE = "/run/q3s/eyes.on", "/run/q3s/draw", "/run/q3s/tune", "/run/q3smetafloor", "/run/q3s/notice"
 PICTURES = "/dev/shm/q3eyes"
-AIM = "/dev/shm/q3aim"
+AIM, LATE = "/dev/shm/q3aim", "/var/lib/q3s/tw"
 AHEAD = "/var/lib/q3s/lookahead"
 SIZE = "/var/lib/q3s/area"
 STATE = "/tmp/q3svr/state"
@@ -308,12 +309,16 @@ def switch(on=None):
     say(f"colour cameras {'on' if on else 'off'}")
 
 
-def running():
+def state():
     try:
         with open(STATE) as f:
-            return f.read().strip() == "running"
+            return f.read().strip()
     except OSError:
-        return False
+        return "stopped"
+
+
+def running():
+    return state() == "running"
 
 
 def ahead():
@@ -331,6 +336,23 @@ def shown():
         return count if magic == 0x59453351 else 0
     except (OSError, struct.error):
         return 0
+
+
+def late():
+    if os.path.exists(LATE):
+        os.unlink(LATE)
+    else:
+        write(LATE, "0\n")
+    on = not os.path.exists(LATE)
+    say(f"late aiming {'on' if on else 'off'}, SteamVR starts again")
+    if running():
+        subprocess.run(["/usr/bin/q3svr", "stop"])
+        end = time.monotonic() + 60
+        time.sleep(2)
+        while state() in ("running", "starting", "stopping") and time.monotonic() < end:
+            time.sleep(0.5)
+        time.sleep(2)
+        subprocess.run(["/usr/bin/q3svr", "start"])
 
 
 def aimed(said, path=AIM):
@@ -400,6 +422,6 @@ def main():
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
-        {"eyes": switch, "draw": lambda: write(DRAW, ""), "tune": lambda: write(TUNE, "")}[sys.argv[1]]()
+        {"eyes": switch, "draw": lambda: write(DRAW, ""), "tune": lambda: write(TUNE, ""), "aim": late}[sys.argv[1]]()
     else:
         main()

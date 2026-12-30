@@ -1,6 +1,7 @@
 name: shader
 on:
   push:
+    branches: [shader]
     paths: ["patches/quest3-port.patch", ".github/workflows/shader.yml"]
 permissions:
   contents: read
