@@ -1,5 +1,5 @@
 diff --git a/image/src/hmd/driver_q2hmd.cpp b/image/src/hmd/driver_q2hmd.cpp
-index 063220d..7138d5c 100644
+index 063220d..d7c2c05 100644
 --- a/image/src/hmd/driver_q2hmd.cpp
 +++ b/image/src/hmd/driver_q2hmd.cpp
 @@ -85,6 +85,11 @@ static float crom(float t)
@@ -50,7 +50,7 @@ index 063220d..7138d5c 100644
  static int OLDLENS = 0;
  
  // viewport (u across the panel = 0..1920, v down the eye's 1832 panel rows) -> render-target UV of that eye
-@@ -165,6 +187,7 @@ public:
+@@ -165,15 +187,23 @@ public:
  	void GetEyeOutputViewport(EVREye e, uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h) override
  	{   // Quest 2: left eye on the lower panel half (Q2VR_EYESWAP=1, set by q2vrtest).
  		static int sw = envi("Q2VR_EYESWAP", 0);
@@ -58,7 +58,12 @@ index 063220d..7138d5c 100644
  		*x = 0; *y = ((e == Eye_Left) != (sw != 0)) ? 0 : DH / 2; *w = DW; *h = DH / 2; }
  	void GetProjectionRaw(EVREye e, float *l, float *r, float *t, float *b) override
  	{
-@@ -174,6 +197,10 @@ public:
+ 		if (OLDLENS) { *l = -TPROJ; *r = TPROJ; *t = -TPROJ; *b = TPROJ; return; }
+ 		*l = e == Eye_Left ? -T_OUT : -T_IN; *r = e == Eye_Left ? T_IN : T_OUT; *t = -T_UP; *b = T_DN;
++		// SteamVR builds its matrix so that "bottom" is the edge that ends up on top (openvr wiki, ComposeProjection; ALVR does the same).
++		// The Quest 2's two are nearly equal; the Quest 3's are 44 and 55 degrees, and the other way round the world bends with every move.
++		if (QUEST3) { *t = -T_DN; *b = T_UP; }
+ 	}
  	DistortionCoordinates_t ComputeDistortion(EVREye e, float u, float v) override
  	{
  		DistortionCoordinates_t d;
@@ -69,7 +74,7 @@ index 063220d..7138d5c 100644
  		if (OLDLENS) {
  			float ou, ov; distort(e == Eye_Left ? 0 : 1, u, v, &ou, &ov);
  			d.rfRed[0] = d.rfGreen[0] = d.rfBlue[0] = ou; d.rfRed[1] = d.rfGreen[1] = d.rfBlue[1] = ov; return d;
-@@ -1481,7 +1508,7 @@ public:
+@@ -1481,7 +1511,7 @@ public:
  		setVal<float>(c, Prop_DisplayFrequency_Float, (float)envi("Q2VR_HZ", 72), k_unFloatPropertyTag);
  		// eye separation from the IPD slider position (Meta: 1 = 58 mm, 2 = 63 mm, 3 = 68 mm)
  		cont = c;
@@ -78,7 +83,7 @@ index 063220d..7138d5c 100644
  		if (mm) ipd = mm / 1000.0f;
  		setVal<float>(c, Prop_UserIpdMeters_Float, ipd, k_unFloatPropertyTag); ipd_mm = (int)(ipd * 1000 + 0.5f);
  		Log("q2hmd: eyes: IPD %d mm (slider position %d), left eye on the %s half of the panel\n", ipd_mm, IPDPOS, envi("Q2VR_EYESWAP", 0) ? "lower" : "upper");
-@@ -1628,7 +1655,7 @@ public:
+@@ -1628,7 +1658,7 @@ public:
  			if (n) Log("q2hmd: lens centre adjusted %+.1f mm toward the nose\n", sg * n * 0.1f);
  		}
  		Log("q2hmd: lens model %s, IPD slider position %d: FOV inner %.3f outer %.3f up %.3f down %.3f (tan), lens %.1f mm in\n",
@@ -1424,7 +1429,7 @@ index 00d996e..7e42799 100644
    echo 1 > /proc/sys/kernel/panic_on_oops
    if [ "$own" = run ]; then
 diff --git a/quest3s/island-inner.sh b/quest3s/island-inner.sh
-index 448c6bf..d7db288 100644
+index 448c6bf..20722ed 100644
 --- a/quest3s/island-inner.sh
 +++ b/quest3s/island-inner.sh
 @@ -20,7 +20,8 @@ if [ "${2:-}" != inside ]; then
@@ -1481,7 +1486,7 @@ index 448c6bf..d7db288 100644
  start standins "$SYSTEM" /q2/q2islandhost "" ""
  start fidelity "$FIDELITY" /system_ext/bin/trackingfidelityservice   # tells the tracker what to track, and with it which cameras run
  start tracking "$TRACKER" /odm/bin/trackingservice
-@@ -208,10 +215,12 @@ buzz() {   # SteamVR's driver writes into this pipe when a controller should vib
+@@ -208,15 +215,24 @@ buzz() {   # SteamVR's driver writes into this pipe when a controller should vib
    ( exec env -i $ENVIRONMENT LD_LIBRARY_PATH=$SYSTEM /usr/bin/chroot $R /q2/q2haptics "0$(sed -n 's/^1 \([0-9a-f]*\):.*/\1/p' <<< "$told")" \
      "0$(sed -n 's/^0 \([0-9a-f]*\):.*/\1/p' <<< "$told")" ) <> /dev/shm/q2haptic >> $O/vibration.log 2>&1 & BUZZ=$!
  }
@@ -1494,8 +1499,21 @@ index 448c6bf..d7db288 100644
 +if [ $MODE = live ]; then
    log "== live: the pose goes to /dev/shm/q2pose (state: /var/log/q3s/metapose.txt), buttons to /dev/shm/q2ctl, vibration from /dev/shm/q2haptic. Stop: systemctl stop q3s-meta"
  else log "== 75 s: put the headset on or turn it slowly in a lit room, press a button on both controllers and hold them in view"; fi
++levels() {   # Quest 3, every 20 s in the PC's log: how each controller is tracked, and where head and controllers are
++  [ -n "$Q3" ] && [ $((SECONDS-leveled)) -ge 20 ] || return; leveled=$SECONDS
++  tool "$SYSTEM" /system/bin/dumpsys tracking 2>/dev/null | awk '/(^|[^A-Za-z])Right --/{h="right"} /(^|[^A-Za-z])Left --/{h="left"}
++    h!="" && match($0,/Tracking Level: [A-Za-z0-9]+/){s=s " " h " " substr($0,RSTART+16,RLENGTH-16); h=""} END{print "q3s-pose: controllers:" s}' > /dev/kmsg
++  tail -n 5 /var/log/q3s/metapose.txt 2>/dev/null | grep -aE 'newest state|tracked, age' | cut -c1-330 | sed 's/^/q3s-pose: /' | while IFS= read -r l; do echo "$l" > /dev/kmsg; done
++}
++leveled=$SECONDS
  T0=$SECONDS; told=""; taken=""; announced=0; tries=0; both=""; dead=" "; buzzing=""; BUZZ=""; tried=-10
-@@ -224,7 +233,7 @@ while [ $MODE = live ] || [ $((SECONDS-T0)) -lt 75 ]; do
+ while [ $MODE = live ] || [ $((SECONDS-T0)) -lt 75 ]; do
+-  sleep 1; watchdog; hands; again; buzz
++  sleep 1; watchdog; hands; again; buzz; levels
+   for n in "${!PID[@]}"; do alive $n || [[ $dead == *" $n "* ]] || { dead="$dead$n "; log "$n ENDED: $(tail -n 6 $O/$n.log)"; }; done
+   [[ $dead == *" sensors "* || $dead == *" tracking "* ]] && break
+   if [ -z "$both" ] && [ $((SECONDS % 3)) = 0 ]; then   # each controller is announced to the tracker once it has connected
+@@ -224,7 +240,7 @@ while [ $MODE = live ] || [ $((SECONDS-T0)) -lt 75 ]; do
      [ -z "$c" ] || [ "$c" = "$told" ] || { echo "$c" > $R/q2/ctl-late.tmp; mv $R/q2/ctl-late.tmp $R/q2/ctl-late; told=$c; announced=$SECONDS
        [ "$(echo "$c" | wc -l)" = 2 ] && both=1; log "controllers connected: $(echo "$c" | sed 's/^0.*/right/; s/^1.*/left/' | tr '\n' ' ')"
        # the preload library cannot compare versions without Meta's update file, so this does

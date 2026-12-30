@@ -30,6 +30,7 @@ clang $android $program -o "$out/q2islandhost" "$up/island_fix_2_10_rev2/v14/hos
 clang $android $program -Wl,--build-id -o "$out/q2haptics" "$island/haptics.c" $stubs
 clang $linux -static -fno-builtin -fno-math-errno -DQ3S -o "$out/q2metapose" "$island/metapose.c"
 rm -r "$work"
+python3 -B "$(dirname "$0")/check.py" "$up/image/src/hmd/driver_q2hmd.cpp"
 
 grep -q Q2ISLAND-BLOCKED-FW "$out/libq2island.so"
 grep -q "syncboss packet" "$out/libq2island.so"
