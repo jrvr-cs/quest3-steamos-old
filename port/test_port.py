@@ -1172,7 +1172,8 @@ def test_larger_disk():
         try:
             q3s_serve.KEEP_FREE, q3s_serve.LARGEST = 0, q3s_serve.GIB + len(image)
             disk = q3s_serve.Disk(path, grow=True)
-            assert disk.size == len(image) + q3s_serve.GIB and os.stat(path + ".more").st_blocks == 0
+            assert disk.size == len(image) + q3s_serve.GIB and os.stat(path + ".more").st_blocks <= 16
+            assert ".truncate(" not in (PROJECT / "tools" / "q3s_serve.py").read_text()
             new = os.urandom(4 * block)
             disk.write(6 * block, new)
             disk.write(disk.size - block, new[:block])
@@ -1237,6 +1238,30 @@ def test_bluetooth_switch():
             os.killpg(run.pid, 9)
             run.wait()
     assert "'bluetooth': ['/bin/sh'" in steamos_files()["etc/q3s-remote"][0].decode()
+
+
+def test_headset_waits_for_disk():
+    sent = []
+    keep = boot.ROOT, boot.send
+    with tempfile.TemporaryDirectory() as room:
+        for folder in ("tools", "steamos", "log"):
+            Path(room, folder).mkdir()
+        server = Path(room, "tools/q3s_serve.py")
+        try:
+            boot.ROOT = Path(room)
+            boot.send = lambda *a: sent.append(time.monotonic())
+            server.write_text("import os, time\ntime.sleep(1)\nopen(os.environ['Q3_READY'], 'w').close()\ntime.sleep(0.5)\n")
+            begun = time.monotonic()
+            boot.steamos("fastboot", "S", Path(room, "x.img"), Path(room, "log"))
+            assert len(sent) == 1 and sent[0] - begun >= 1 and not os.listdir(Path(room, "log"))
+            server.write_text("raise SystemExit(1)\n")
+            try:
+                boot.steamos("fastboot", "S", Path(room, "x.img"), Path(room, "log"))
+                raise AssertionError("started without a disk")
+            except SystemExit as e:
+                assert "did not start" in str(e) and len(sent) == 1
+        finally:
+            boot.ROOT, boot.send = keep
 
 
 def test_direct_start():

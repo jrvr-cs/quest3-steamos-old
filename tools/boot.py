@@ -141,11 +141,14 @@ def send(tool, serial, image, log):
 
 def steamos(tool, serial, image, log):
     disk = ROOT / "steamos" / "disk.img"
-    server = subprocess.Popen([sys.executable, str(ROOT / "tools" / "q3s_serve.py"), str(disk)], env={**os.environ, "Q3_LOGS": str(log), "Q3_EXTRAS": str(ROOT / "extras" / "extras.tar"), "Q3_TRACKING": str(ROOT / "extras" / "tracking.tar")})
+    ready = log / "disk-ready"
+    server = subprocess.Popen([sys.executable, str(ROOT / "tools" / "q3s_serve.py"), str(disk)], env={**os.environ, "Q3_LOGS": str(log), "Q3_READY": str(ready), "Q3_EXTRAS": str(ROOT / "extras" / "extras.tar"), "Q3_TRACKING": str(ROOT / "extras" / "tracking.tar")})
     try:
-        time.sleep(3)
-        if server.poll() is not None:
-            sys.exit("The disk server did not start. Nothing was sent to the headset.")
+        while not ready.exists():
+            if server.poll() is not None:
+                sys.exit("The disk server did not start. Nothing was sent to the headset.")
+            time.sleep(0.2)
+        ready.unlink()
         send(tool, serial, image, log)
         print("Keep this window open: SteamOS's disk is on this PC. Unplugging the cable restarts the headset into Quest OS.")
         server.wait()

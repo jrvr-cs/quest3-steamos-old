@@ -43,6 +43,16 @@ def sparse(file):
     return bool(control(msvcrt.get_osfhandle(file.fileno()), 0x900C4, None, 0, None, 0, ctypes.byref(wintypes.DWORD()), None))
 
 
+def receive_file(file, count):
+    data = bytearray()
+    while len(data) < count:
+        piece = file.read(count - len(data))
+        if not piece:
+            raise OSError('the disk file is shorter than it was')
+        data += piece
+    return bytes(data)
+
+
 class Disk:
     """The image plus the changes: a file of records, 8 bytes block number + the block. A block has one record."""
     RECORD = 8 + BLOCK
@@ -56,9 +66,13 @@ class Disk:
         self.where = {}
         # a record that was cut off (PC switched off) was never confirmed to the headset by a flush: it is overwritten
         self.count = os.path.getsize(path + '.changes') // self.RECORD
-        for n in range(self.count):
-            self.changes.seek(n * self.RECORD)
-            self.where[struct.unpack('>Q', self.changes.read(8))[0]] = n
+        if self.count > 1 << 18:
+            print('reading what SteamOS has stored', flush=True)
+        with open(path + '.changes', 'rb', buffering=0) as f:
+            for first in range(0, self.count, 1024):
+                piece = receive_file(f, min(1024, self.count - first) * self.RECORD)
+                for n in range(len(piece) // self.RECORD):
+                    self.where[int.from_bytes(piece[n * self.RECORD:n * self.RECORD + 8], 'big')] = first + n
         self.more = None
         if grow or os.path.exists(path + '.more'):
             self.extend(path + '.more', grow)
@@ -72,7 +86,8 @@ class Disk:
         if grow and want > have:
             try:
                 if sparse(self.more):
-                    self.more.truncate(want)
+                    self.more.seek(want - BLOCK)
+                    self.more.write(bytes(BLOCK))
                     have = want
                 else:
                     print('the disk stays as it is: this drive cannot hold a file with gaps', flush=True)
@@ -87,12 +102,7 @@ class Disk:
         if offset + length > self.base:
             inside = max(0, self.base - offset)
             self.more.seek(offset + inside - self.base)
-            rest = bytearray()
-            while len(rest) < length - inside:
-                piece = self.more.read(length - inside - len(rest))
-                if not piece:
-                    raise OSError('the disk file is shorter than it was')
-                rest += piece
+            rest = receive_file(self.more, length - inside)
             return bytes(self.read(offset, inside)) + rest if inside else rest
         data = self.image[offset:offset + length]
         changed = [b for b in range(offset // BLOCK, (offset + length) // BLOCK) if b in self.where] if self.where else []
@@ -278,6 +288,8 @@ def main():
     disk = Disk(sys.argv[1], grow=True)
     print(f'{disk.size / GIB:.0f} GB for SteamOS', flush=True)
     print(f'{disk.count * BLOCK >> 20} MiB of changes, waiting for the headset', flush=True)
+    if os.environ.get('Q3_READY'):
+        open(os.environ['Q3_READY'], 'w').close()
     link = find()
     print(f'{time.strftime("%X")} connected', flush=True)
     link.sendall(b'Q3SDISK1' + struct.pack('>Q', disk.size))
