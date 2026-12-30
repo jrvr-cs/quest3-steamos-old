@@ -1330,6 +1330,22 @@ def test_game_report():
     assert "'game': ['systemd-run'" in steamos_files()["etc/q3s-remote"][0].decode()
 
 
+def test_programs_load():
+    space = {}
+    exec((PROJECT / "base/tools/test_driver_load.py").read_text().split("\nneed, give =")[0].replace("Path(__file__)", "Path('.')"), space)
+    checked = 0
+    for name, (data, mode) in steamos_files().items():
+        if data[:6] != b"\x7fELF\x02\x01" or name.endswith(".ko") or b".dynsym\0" not in data:
+            continue
+        need, _ = space["dynsyms"](data)
+        assert not [n for n in need if n.startswith("__aarch64_")], (name, need)
+        if name.endswith("libq2vrdisplay.so"):
+            libc = set(re.findall(r"\bS\((\w+)\)", (PROJECT / "base/image/src/layer/libcstub.c").read_text()))
+            assert need and need <= libc, need - libc
+        checked += 1
+    assert checked >= 6, checked
+
+
 def test_game_speed():
     files = steamos_files()
     text = {n: files[n][0].decode("utf-8", "replace") for n in ("init.q3s", "etc/q3s", "etc/q3s-hardware")}

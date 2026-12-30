@@ -3535,6 +3535,8 @@ LVL=${Q2VR_LEVEL:-$(cat /var/lib/q2/vrlevel2 2>/dev/null | tr -cd 0-9)}; LVL=${L
 [ -e /var/lib/q2/defaults189 ] || { rm -f /var/lib/q2/vrlevel2; touch /var/lib/q2/defaults189; }   # desk-189: undo desk-188's level 5
 if [ ! -e /var/lib/q2/defaults185 ]; then rm -f /var/lib/q2/vrscale /var/lib/q2/panelscale /var/lib/q2/tuprio /var/lib/q2/vrquality /var/lib/q2/vrlevel2; touch /var/lib/q2/defaults185; fi
 [ -e /var/lib/q2/defaults268 ] || { rm -f /var/lib/q2/panelscale; touch /var/lib/q2/defaults268; }   # desk-268: picture size default 65
+LAYER=$(cksum < /usr/share/q2vr/libq2vrdisplay.so 2>/dev/null)
+[ "$LAYER" = "$(cat /var/lib/q2/vrlevel.for 2>/dev/null)" ] || { rm -f /var/lib/q2/vrlevel2; echo "$LAYER" > /var/lib/q2/vrlevel.for; }   # a crash of another display library says nothing about this one
 [ -e /var/lib/q2/vrlevel2 ] || [ -n "$Q2VR_LEVEL" ] || LVL=0
 VQ=$(cat /var/lib/q2/vrquality 2>/dev/null | tr -cd a-z); VQ=${VQ:-best}   # desk-185: best again (fast showed no clear gain); desk-182: "fast" (cheaper lens correction, lets the full-size picture keep 90 Hz) by default; "best" = full quality
 S=/tmp/q2vr; mkdir -p $S; chmod 1777 $S
