@@ -590,7 +590,7 @@ def test_tracking_link():
 def test_vr_files():
     files = steamos_files()
     driver, layer = files["usr/share/q3svr/driver_q2hmd.so"][0], files["usr/share/q3svr/libq2vrdisplay.so"][0]
-    assert b"Q2VR_Q3_TILT" in driver and b"Quest 3 SteamOS\0" in driver and b"4128x2208" in layer
+    assert b"Q2VR_Q3_TILT" in driver and b"Q2VR_Q3_IPD" in driver and b"Quest 3 SteamOS\0" in driver and b"4128x2208" in layer
     init = files["init.q3s"][0].decode()
     assert "Q2VR_QUEST3=1" in init and "SteamVR is not ported" not in files["etc/q3s"][0].decode()
     assert {f"etc/q3tracker/{n}" for n in ("island-inner.sh", "q2metapose", "q2logd.py", "q2ctlinput.py", "q2/libq2island.so", "q2/q2islandhost", "q2/q2haptics")} <= set(files)
@@ -637,6 +637,46 @@ def test_pointer():
         Path(room, "active").unlink()
         assert pointer.take("b", ["1", "0"], 100, 100) and state()[2] == 0
         assert not pointer.take("k", ["Return", "1"], 100, 100)
+
+
+def engine(cold):
+    words = [tracking.NOP] * 400
+    words[10:12] = 0xD63F0100, 0x36000000 | 40 << 5
+    refer = 200 if cold else 60
+    if cold:
+        words[60] = 0x94000000 | 190 - 60
+        words[190] = 0xD10583FF
+    message = 0x3010
+    words[refer] = 0x90000000 | (message >> 12) - (4 * refer >> 12) >> 2 << 5 | ((message >> 12) - (4 * refer >> 12) & 3) << 29 | 1
+    words[refer + 1] = 0x91000000 | (message & 0xFFF) << 10 | 1 << 5 | 1
+    head = b"\x7fELF\x02" + bytes(27) + struct.pack("<Q", 64) + bytes(14) + struct.pack("<HH", 56, 1)
+    head = head.ljust(64, b"\0") + struct.pack("<IIQQQQQQ", 1, 5, 0x1000, 0, 0, 0x4000, 0x4000, 4096)
+    code = b"".join(w.to_bytes(4, "little") for w in words)
+    return head.ljust(0x1000, b"\0") + code.ljust(message, b"\0") + tracking.PRIORITY + bytes(0x1000)
+
+
+def test_engine_priority_check():
+    for cold in (False, True):
+        assert tracking.priority_check(engine(cold)) == (0x1000 + 44, tracking.NOP), cold
+    assert tracking.priority_check(engine(False).replace(tracking.PRIORITY, b"x" * len(tracking.PRIORITY))) is None
+
+
+def test_lens_sensor():
+    inner = steamos_files()["etc/q3tracker/island-inner.sh"][0].decode()
+    begin = inner.index("  N=; for f in /sys/bus/i2c")
+    part = inner[begin:inner.index('chmod 666 $R/q2/props', begin)].replace("/sys/bus", "$T/bus").rsplit("fi\n", 1)[0]
+    with tempfile.TemporaryDirectory() as room:
+        for name, text in (("r/q2/props", ""), ("p/IPD_MIN_ADC", "5000.50"), ("p/IPD_MAX_ADC", "-7000.50")):
+            Path(room, name).parent.mkdir(parents=True, exist_ok=True)
+            Path(room, name).write_text(text)
+        run = lambda: subprocess.run(["bash", "-c", "log() { :; }\n" + part], env={**os.environ, "T": room, "R": room + "/r", "P": room + "/p"}, check=True)
+        run()
+        assert "sysfs_nodes=/q2/lenses\n" in Path(room, "r/q2/props").read_text() and Path(room, "r/q2/lenses").read_text() == "-1000\n"
+        node = Path(room, "bus/i2c/drivers/ak09973/0-0010/iio:device1/in_magn_z_raw")
+        node.parent.mkdir(parents=True)
+        node.write_text("1200\n")
+        run()
+        assert Path(room, "r/q2/props").read_text().splitlines()[-2] == f"ro.iad.sysfs_nodes={node}"
 
 
 if __name__ == "__main__":

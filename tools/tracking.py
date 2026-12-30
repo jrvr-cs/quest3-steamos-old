@@ -150,6 +150,7 @@ def priority_check(data):
         if sys.byteorder == "big":
             code.byteswap()
         page = message >> 12
+        sites = []
         for n, word in enumerate(code):
             here = address + 4 * n
             if word & 0x1F000000 != 0x10000000:
@@ -162,6 +163,14 @@ def priority_check(data):
                     continue
             elif here + apart != message:
                 continue
+            sites.append(n)
+        starts = set()
+        for n in sites:
+            begin = next((m for m in range(n, max(0, n - 120), -1) if code[m] & 0xFFC003FF == 0xD10003FF or code[m] & 0xFFC07FFF == 0xA9807BFD), None)
+            if begin is not None:
+                starts.add(begin)
+        callers = [n for n, word in enumerate(code) if word >> 26 == 0x25 and n + signed(word & 0x3FFFFFF, 26) in starts] if starts else []
+        for n in sites + callers:
             for m in range(max(1, n - 8000), min(len(code), n + 8000)):
                 kind = code[m] & 0xFFF8001F
                 if kind not in (0x36000000, 0x37000000) or not any(w & 0xFFFFFC1F == 0xD63F0000 for w in code[max(0, m - 3):m]):
@@ -186,6 +195,7 @@ def manifest(path, text):
 
 def collect(headset, say=print):
     vndk = sorted(headset.shell("ls -d /apex/com.android.vndk.v* 2>/dev/null").split())
+    vndk = [v for v in vndk if "@" not in v] or vndk
     vndk = vndk[-1] if vndk else "/apex/com.android.vndk.v34"
     vendor = ["/odm/lib64", "/vendor/lib64", f"{vndk}/lib64", "/odm/lib64/hw", "/vendor/lib64/hw", BIONIC, "/system/lib64"]
     places = {"system": SYSTEM, "fidelity": FIDELITY, "tracker": TRACKER, "vendor": vendor}
