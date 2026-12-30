@@ -22,7 +22,7 @@ struct list { size_t count; const char *first; };
 struct call { char room[32]; void *f; };
 struct vector { char *from, *to, *room; };
 struct buffer { uint32_t slot, pad, w, h; uint16_t format, pad2; uint32_t layers; uint64_t usage; char middle[0x58 - 0x20]; void *hardware; void *owner; };
-struct camera { uint32_t id, pad; struct vector buffers, metadata; };
+struct camera { uint32_t id, group; struct vector buffers, metadata; };
 struct metadata { struct vector cameras; long rest[60]; };
 struct plane { void *data; uint32_t pixel, row; };
 struct planes { uint32_t count; struct plane plane[4]; };
@@ -105,11 +105,22 @@ static void *worker(void *what)
 	return 0;
 }
 
-static struct buffer *find(const uint32_t *frame, const struct camera *c)
+static struct buffer *find(const uint32_t *frame)
 {
-	uint32_t n = (c->buffers.to - c->buffers.from) / 0x68;
-	for (int i = 1; i < 3; i++) if (frame[i] < n) return (struct buffer *)(c->buffers.from + frame[i] * 0x68);
+	for (int exact = 1; exact >= 0; exact--)
+		for (char *at = known.cameras.from; at < known.cameras.to; at += sizeof(struct camera)) {
+			const struct camera *c = (const struct camera *)at;
+			if (c->id == frame[0] && (!exact || c->group == frame[2]) && frame[1] < (c->buffers.to - c->buffers.from) / 0x68)
+				return (struct buffer *)(c->buffers.from + frame[1] * 0x68);
+		}
 	return 0;
+}
+
+static const char *unwrap(const struct list *outer)
+{
+	if (outer->count != 1 || !outer->first) return 0;
+	const struct list *inner = (const struct list *)outer->first;
+	return inner->count == 1 ? inner->first : 0;
 }
 
 static const uint8_t *steady(int eye, const uint8_t *from, size_t size, size_t at)
@@ -171,10 +182,11 @@ static double moment(uint64_t stamp, double now)
 
 static void picture(void *f, void *sets_)
 {
-	const struct list *all = sets_;
-	if (total < 1) printf("q3eyes: first call: %zx %p\n", all->count, all->first);
-	if (!all->count || all->count > 8 || !all->first) { total++; return; }
-	const char *s = all->first;
+	const char *s = unwrap(sets_);
+	if (!s) {
+		if (!total++) printf("q3eyes: the picture sets look different from what was expected\n");
+		return;
+	}
 	const int count = *(const uint8_t *)(s + 0x419);
 	if (!words) printf("q3eyes: %d frames in a set\n", count);
 	const double now = seconds(CLOCK_MONOTONIC);
@@ -198,9 +210,9 @@ static void picture(void *f, void *sets_)
 	uint32_t *to = (uint32_t *)(shared + HEAD + (size_t)slot * map->w * 2 * map->h * 4);
 	for (int eye = 0; eye < 2; eye++) {
 		jobs[eye].on = 0;
-		if (!frames[eye]) continue;
-		for (char *c = known.cameras.from; c < known.cameras.to; c += sizeof(struct camera))
-			if (((struct camera *)c)->id == map->id[eye]) held[eye] = find(frames[eye], (struct camera *)c);
+		if (!frames[eye] || frames[eye][3] < 2) continue;
+		held[eye] = find(frames[eye]);
+		if (!held[eye] && failed++ < 5) printf("q3eyes: camera %u has no buffer %u\n", frames[eye][0], frames[eye][1]);
 		if (held[eye] && !prepare(eye, held[eye], to)) held[eye] = 0;
 	}
 	if (held[0] || held[1]) {
@@ -284,7 +296,7 @@ int main(int argc, char **argv)
 	if (!stream) { printf("q3eyes: no colour cameras\n"); return 1; }
 	known = ((struct metadata (*)(void *))((void **)stream[0])[2])(stream);
 	for (char *c = known.cameras.from; c < known.cameras.to; c += sizeof(struct camera))
-		printf("q3eyes: camera %u has %ld buffers\n", ((struct camera *)c)->id, (long)(((struct camera *)c)->buffers.to - ((struct camera *)c)->buffers.from) / 0x68);
+		printf("q3eyes: camera %u of group %u has %ld buffers\n", ((struct camera *)c)->id, ((struct camera *)c)->group, (long)(((struct camera *)c)->buffers.to - ((struct camera *)c)->buffers.from) / 0x68);
 	void **maker = compositor().p, **composite = ((struct ptr (*)(void *, struct text *))((void **)maker[0])[2])(maker, &who).p;
 	void **handle = ((void **(*)(void *))((void **)stream[0])[3])(stream);
 	struct call each = { "", function };

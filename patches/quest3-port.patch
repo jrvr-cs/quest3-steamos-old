@@ -1619,7 +1619,7 @@ index 00d996e..7e42799 100644
    echo 1 > /proc/sys/kernel/panic_on_oops
    if [ "$own" = run ]; then
 diff --git a/quest3s/island-inner.sh b/quest3s/island-inner.sh
-index 448c6bf..6fbd519 100644
+index 448c6bf..52fee99 100644
 --- a/quest3s/island-inner.sh
 +++ b/quest3s/island-inner.sh
 @@ -20,13 +20,15 @@ if [ "${2:-}" != inside ]; then
@@ -1683,7 +1683,7 @@ index 448c6bf..6fbd519 100644
  start standins "$SYSTEM" /q2/q2islandhost "" ""
  start fidelity "$FIDELITY" /system_ext/bin/trackingfidelityservice   # tells the tracker what to track, and with it which cameras run
  start tracking "$TRACKER" /odm/bin/trackingservice
-@@ -208,15 +216,36 @@ buzz() {   # SteamVR's driver writes into this pipe when a controller should vib
+@@ -208,15 +216,37 @@ buzz() {   # SteamVR's driver writes into this pipe when a controller should vib
    ( exec env -i $ENVIRONMENT LD_LIBRARY_PATH=$SYSTEM /usr/bin/chroot $R /q2/q2haptics "0$(sed -n 's/^1 \([0-9a-f]*\):.*/\1/p' <<< "$told")" \
      "0$(sed -n 's/^0 \([0-9a-f]*\):.*/\1/p' <<< "$told")" ) <> /dev/shm/q2haptic >> $O/vibration.log 2>&1 & BUZZ=$!
  }
@@ -1710,6 +1710,7 @@ index 448c6bf..6fbd519 100644
 +    python3 $M/q3eyesmap $R/persist/calibration/camera_calibration.json $R/q2/eyes.map 2>> $O/eyes.log || { log "no lens numbers for the colour cameras"; rm -f /run/q3s/eyes.on; return; }
 +    ( exec env -i $ENVIRONMENT LD_LIBRARY_PATH=$TRACKER /usr/bin/chroot $R /q2/q3eyes ) <> /dev/shm/q3eyes >> $O/eyes.log 2>&1 & EYES=$!
 +    chmod 644 /dev/shm/q3eyes; log "starting the colour cameras"
++    ( sleep 4; grep -a "^q3eyes:" $O/eyes.log | tail -n 24 | cut -c1-300 | while IFS= read -r l; do echo "q3s-pose: $l" > /dev/kmsg; done ) &
 +  elif [ -n "$EYES" ]; then
 +    kill $EYES 2>/dev/null; wait $EYES 2>/dev/null; EYES=; log "the colour cameras are off: $(grep 'picture pairs' $O/eyes.log | tail -n 1)"
 +  fi
@@ -1722,7 +1723,7 @@ index 448c6bf..6fbd519 100644
    for n in "${!PID[@]}"; do alive $n || [[ $dead == *" $n "* ]] || { dead="$dead$n "; log "$n ENDED: $(tail -n 6 $O/$n.log)"; }; done
    [[ $dead == *" sensors "* || $dead == *" tracking "* ]] && break
    if [ -z "$both" ] && [ $((SECONDS % 3)) = 0 ]; then   # each controller is announced to the tracker once it has connected
-@@ -224,7 +253,7 @@ while [ $MODE = live ] || [ $((SECONDS-T0)) -lt 75 ]; do
+@@ -224,7 +254,7 @@ while [ $MODE = live ] || [ $((SECONDS-T0)) -lt 75 ]; do
      [ -z "$c" ] || [ "$c" = "$told" ] || { echo "$c" > $R/q2/ctl-late.tmp; mv $R/q2/ctl-late.tmp $R/q2/ctl-late; told=$c; announced=$SECONDS
        [ "$(echo "$c" | wc -l)" = 2 ] && both=1; log "controllers connected: $(echo "$c" | sed 's/^0.*/right/; s/^1.*/left/' | tr '\n' ' ')"
        # the preload library cannot compare versions without Meta's update file, so this does
@@ -1946,7 +1947,7 @@ index bd0df06..cc2f0fc 100644
 +done
  while :; do ( in_android /vendor/bin/q3stone - 0.1 ) < $P 2>&1 | grep -E "refused|: -"; done
 diff --git a/quest3s/steamos-root.sh b/quest3s/steamos-root.sh
-index c063aa0..c32176a 100644
+index c063aa0..c431326 100644
 --- a/quest3s/steamos-root.sh
 +++ b/quest3s/steamos-root.sh
 @@ -2,6 +2,12 @@
@@ -1993,7 +1994,7 @@ index c063aa0..c32176a 100644
 +    cp /etc/q3room $Q/room; cp /etc/q3view $Q/view; chmod 755 $Q/room $Q/view
 +    printf '[Unit]\nDescription=Quest 3: position tracking\nAfter=q3s-extras.service q3s-sound.service\n[Service]\nExecStart=/opt/q3s/tracking live\nExecStopPost=-/usr/bin/systemctl stop q3s-meta\nTimeoutStopSec=40\n' > $W/q3s-tracking.service
 +    printf '[Unit]\nDescription=Quest 3: boundary\n[Service]\nExecStart=/opt/q3s/room\nRestart=always\nRestartSec=3\nStandardOutput=null\n' > $W/q3s-room.service
-+    printf '[Unit]\nDescription=Quest 3: the room in SteamVR\nStartLimitIntervalSec=0\n[Service]\nUser=steamos\nEnvironment=HOME=/home/steamos DISPLAY=:0 XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\nExecStart=/opt/q3s/view\nRestart=always\nRestartSec=5\nNice=-5\n' > $W/q3s-view.service
++    printf '[Unit]\nDescription=Quest 3: the room in SteamVR\nStartLimitIntervalSec=0\n[Service]\nUser=steamos\nEnvironment=HOME=/home/steamos DISPLAY=:0 XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\nExecStart=/opt/q3s/view\nRestart=always\nRestartSec=5\nNice=-5\nStandardOutput=kmsg\nStandardError=kmsg\nSyslogIdentifier=q3s-view\n' > $W/q3s-view.service
 +    ln -sf ../q3s-extras.service ../q3s-motion.service ../q3s-tracking.service ../q3s-room.service ../q3s-view.service $W/multi-user.target.wants/
 +  fi
    cat > $W/q3s-sound.service <<'UNIT'
