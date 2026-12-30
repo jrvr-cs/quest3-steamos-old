@@ -53,7 +53,7 @@ class Sensor:
             self.map = mmap.mmap(f.fileno(), 4096, access=mmap.ACCESS_READ)
 
     def read(self):
-        count, *rest = struct.unpack_from("<7d", self.map, 128)
+        count, *rest = struct.unpack_from("<7d", self.map, 640)
         return count, rest[:3], rest[3:]
 
 

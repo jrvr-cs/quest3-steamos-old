@@ -1,6 +1,8 @@
+import subprocess
 import sys
 
 import extras
+import tracking
 from common import ROOT, find_tool, run
 
 FOLDERS = ("/vendor/firmware", "/odm/firmware")
@@ -50,6 +52,10 @@ def main():
     if missing:
         sys.exit(f"Not readable on this headset: {', '.join(missing)}")
     extras.save(adb, ready[0])
+    try:
+        tracking.save(adb, ready[0])
+    except (OSError, ValueError, StopIteration, subprocess.TimeoutExpired) as e:
+        print(f"Position tracking: its files could not be copied ({e!r}). Everything else is complete.")
     print(f"{len(got) + radio} files copied. They belong to Qualcomm and Meta: do not share the folders firmware and extras.")
 
 

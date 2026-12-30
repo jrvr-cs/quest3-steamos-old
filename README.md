@@ -2,7 +2,7 @@
 
 An experimental port of Valve's Steam Frame SteamOS to the Quest 3 (`eureka`). The kernel and startup system are loaded with `fastboot boot`, and SteamOS's disk stays on the PC and reaches the headset over the USB cable. Nothing is flashed.
 
-> **Status:** SteamOS displays the desktop on the Quest 3 and in the PC window. Wi-Fi connects, the head tracker receives roughly 800 IMU samples per second, and the Quest 3 speaker output passed a PipeWire playback test. SteamVR, position tracking, controllers and cameras are not ported.
+> **Status:** SteamOS displays the desktop on the Quest 3 and in the PC window. Wi-Fi connects, the head tracker receives roughly 800 IMU samples per second, and head rotation and sound are confirmed on a headset. SteamVR, and a test of position tracking, controllers and the tracking cameras, are included but **have not run on a headset yet**.
 
 ## What it does to the headset
 
@@ -25,11 +25,11 @@ One exception the scripts cannot control: the Quest 3S port's notes say that hea
 | Run | What happens |
 | --- | --- |
 | `1-probe.bat` | Reads the firmware version, panel and drivers. Changes nothing |
-| `2-get-firmware.bat` | Copies the GPU, Wi-Fi and Bluetooth firmware, and the files for charging and sound, from your own headset (Quest OS has to be running) |
+| `2-get-firmware.bat` | Copies the GPU, Wi-Fi and Bluetooth firmware, and the files for charging, sound and position tracking, from your own headset (Quest OS has to be running) |
 | `3-boot-test.bat` | Starts a small test system from RAM. Saves a report in `logs` and shows an alignment screen: set the picture with the volume and power buttons. SteamOS uses those values too |
 | `4-get-steamos.bat` | Downloads SteamOS 0.5.12 from Valve's servers and checks it against Valve's checksum |
-| `5-boot-steamos.bat` | Starts SteamOS from RAM. Keep the window open: the disk is on the PC. `5-boot-steamos.bat --basic` leaves out charging, sound and head tracking |
-| `6-window.bat` | Shows SteamOS's desktop in a window on the PC, with mouse and keyboard. Use it to join Wi-Fi |
+| `5-boot-steamos.bat` | Starts SteamOS from RAM. Keep the window open: the disk is on the PC. `5-boot-steamos.bat --basic` leaves out charging, sound, head tracking and position tracking |
+| `6-window.bat` | Shows SteamOS's desktop in a window on the PC, with mouse and keyboard. Use it to join Wi-Fi. The buttons below the picture start SteamVR and the tracking test |
 
 Do step 3 before step 4: if the test system does not work, SteamOS will not either.
 
@@ -45,18 +45,32 @@ The LED in the test: blue means the kernel started, green means USB is up, red m
 | GPU | Works for Steam: Vulkan on Turnip (Adreno 740v3). The lens correction uses it too, about 6.5 ms a frame |
 | SteamOS desktop and Steam | Start. Steam's sign-in screen appears; nobody has signed in yet |
 | Wi-Fi, Bluetooth | Wi-Fi connects and reaches the internet. Bluetooth starts; nothing paired with it yet |
-| Charging | The audio processor (ADSP) runs the charger. SteamOS requests up to 900 mA on an enumerated USB 3 standard port or 500 mA on USB 2, and leaves negotiated USB-C charging limits alone. A PC port can supply power while the battery still drains. SteamOS logs the USB power source and the fuel gauge status separately |
+| Charging | Works, but a PC port often gives less than SteamOS uses (about 9 W), and then the battery drains while plugged in. SteamOS shows "discharging" for that reason. A USB 2 port or cable is limited to 500 mA, USB 3 to 900 mA; a USB-C port with a C-to-C cable can give more. The window of `5-boot-steamos.bat` shows the battery once a minute |
 | Speakers | PipeWire uses the Quest 3 speakers by default. A fresh RAM boot registered the audio DSP service and accepted every buffer in a speaker playback test. Playback is capped at 10% while speaker thermal feedback is unavailable. The headphone socket and microphones are not ported |
-| Head rotation | The tracker decodes the Quest 3 SyncBoss driver headers and its 22-byte IMU samples. Calibrate before trying head rotation, see below. No position: leaning does nothing |
-| SteamVR, controllers, cameras | Not ported. SteamVR is switched off |
+| Head rotation | Works on the desktop and feeds SteamVR. Calibrate it once, see below. No position: leaning does nothing |
+| SteamVR | Not tried on a headset. Starts by hand, with head rotation only. The lens correction is the desktop's (compared: at most 0.0002 apart in tangent) |
+| Position tracking, controllers, tracking cameras | A 75 second test, not tried on a headset. It runs Meta's own tracking program, as the 3S port does |
+| Colour cameras, depth sensor | Not ported |
 
-SteamOS restarts the headset into Quest OS after 60 minutes, when the cable is unplugged, or when the PC stops answering.
+SteamOS restarts the headset into Quest OS after 3 hours, when the cable is unplugged, or when the PC stops answering.
 
 ### Head tracking
 
 Press Ctrl+Alt+K once in the PC window and follow the text in the headset: look straight ahead, down, and ahead again. This measures how the motion sensor sits in the headset and is kept in `/var/lib/q3s/imu-mount`. After that the desktop stays in place when you turn your head. Ctrl+Alt+C puts it in front of you again.
 
 The kernel refuses every firmware update of the motion chip, the cameras' FPGA and the controllers (`q3s-no-mcu-flashing.patch` of the 3S port).
+
+### SteamVR
+
+Calibrate the head rotation first. Then press **SteamVR on / off** in the PC window. While SteamVR runs, that window's mouse aims a controller in VR: left button is the trigger, right button B, wheel the thumbstick, Esc the menu. Press the button again to stop. If the picture stays black, press it again too; the desktop comes back.
+
+`/var/lib/q3s/panelscale` is the size of SteamVR's picture in percent (80), `/var/lib/q3s/vrwidth` the width rendered per eye (1760).
+
+### Position tracking
+
+`2-get-firmware.bat` copies Meta's tracking program, its libraries and this headset's calibration to `extras/tracking.tar`. **Test position tracking** in the PC window then sends them to SteamOS, loads the camera drivers and runs the program for 75 seconds. The result appears in the window of `5-boot-steamos.bat`, and a report is saved in `logs`. If the test finds a head position, SteamVR uses it from then on; delete `/var/lib/q3s/metatracking` to go back to rotation only.
+
+Firmware updates are blocked three times during this: the kernel refuses the commands, a guard library in Meta's programs refuses them too, and no firmware image for the motion chip, the cameras' FPGA or the controllers is copied. Any sign of an update in the logs stops everything.
 
 ### Lens correction
 
@@ -78,14 +92,14 @@ track=1
 
 ## Building
 
-The `build` workflow compiles the kernel and packs `parts`. It has not been run yet. The first `parts` were built by hand from the same sources with clang 18.
+The `build` workflow compiles the kernel, the SteamVR driver and the headset programs, and packs `parts`.
 
 | Folder | Contents |
 | --- | --- |
 | `kernel/` | Kernel options SteamOS needs, added to Meta's Quest 3 configuration |
 | `patches/` | Quest 3 changes to the Quest 2 and 3S port, and a build fix for newer compilers |
 | `port/` | Packs the parts, and the tests |
-| `src/` | Sends the test report to the PC |
+| `src/` | Programs for the headset, and the build script for the SteamVR driver, its display layer and the tracking guard |
 | `tools/` | The scripts behind the `.bat` files |
 
 ## Credits

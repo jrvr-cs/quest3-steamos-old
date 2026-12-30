@@ -20,6 +20,7 @@ import q3s_serve
 
 SCALE = 2      # the pictures are half the size of the headset's desktop, 1832 x 1920
 AHEAD = 2      # pictures asked for in advance: one is made while the other is on the cable
+BUTTONS = (('SteamVR on / off', 'r vr'), ('Centre the view', 'r centre'), ('Calibrate head rotation', 'k'), ('Test position tracking', 'r tracking'))
 
 
 def pictures(link):
@@ -45,18 +46,26 @@ class Remote:
         self.window.resizable(False, False)
         self.label = tkinter.Label(self.window, borderwidth=0, background='black', width=90, height=40)
         self.label.pack()
+        bar = tkinter.Frame(self.window)
+        bar.pack(fill='x')
+        for text, what in BUTTONS:
+            tkinter.Button(bar, text=text, takefocus=0, command=lambda w=what: self.send(w) if ' ' in w else self.hotkey(w)).pack(side='left', padx=4, pady=4)
         self.new = self.picture = None
         self.drawn, self.shown = [], 0
-        self.window.bind('<Motion>', lambda e: self.send(f'm {e.x * SCALE} {e.y * SCALE}'))
-        self.window.bind('<ButtonPress>', lambda e: self.send(f'b {e.num} 1'))
-        self.window.bind('<ButtonRelease>', lambda e: self.send(f'b {e.num} 0'))
-        self.window.bind('<MouseWheel>', lambda e: [self.send(f'b {4 if e.delta > 0 else 5} {down}') for down in (1, 0)])
+        self.label.bind('<Motion>', lambda e: self.send(f'm {e.x * SCALE} {e.y * SCALE}'))
+        self.label.bind('<ButtonPress>', lambda e: self.send(f'b {e.num} 1'))
+        self.label.bind('<ButtonRelease>', lambda e: self.send(f'b {e.num} 0'))
+        self.label.bind('<MouseWheel>', lambda e: [self.send(f'b {4 if e.delta > 0 else 5} {down}') for down in (1, 0)])
         self.window.bind('<KeyPress>', lambda e: self.send(f'k {e.keysym} 1') or 'break')
         self.window.bind('<KeyRelease>', lambda e: self.send(f'k {e.keysym} 0') or 'break')
         self.window.bind('<FocusOut>', lambda e: [self.send(f'k {k} 0') for k in ('Shift_L', 'Control_L', 'Alt_L')])
         self.window.bind('<<Picture>>', self.show)
         self.window.after(0, threading.Thread(target=self.receive, daemon=True).start)
         self.window.after(1000, self.count)
+
+    def hotkey(self, key):
+        for name, down in [('Control_L', 1), ('Alt_L', 1), (key, 1), (key, 0), ('Alt_L', 0), ('Control_L', 0)]:
+            self.send(f'k {name} {down}')
 
     def send(self, line):
         try:

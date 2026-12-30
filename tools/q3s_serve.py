@@ -124,11 +124,18 @@ def log_line(record):
     return b'[%12.6f] %s\n' % (int(head.split(b',')[2]) / 1e6, text)
 
 
+SHOWN = ((b'q3s-battery: ', 'battery'), (b'q3s-tracking: ', 'tracking'), (b'q3s-vr: SteamVR running', 'SteamVR is running'), (b'q3s-vrd: SteamVR stopped', 'SteamVR has stopped'))
+
+
 def save_log(link, path):
     with open(path, 'wb', buffering=0) as f, link, link.makefile('rb') as records:
         try:
             for record in records:
-                f.write(log_line(record.rstrip(b'\n')))
+                line = log_line(record.rstrip(b'\n'))
+                f.write(line)
+                for mark, name in SHOWN:
+                    if mark in line:
+                        print(f"{time.strftime('%X')} {name}: {line.split(mark, 1)[1].decode('utf-8', 'replace').strip()}", flush=True)
         except OSError:   # the headset restarted
             pass
 
@@ -150,7 +157,47 @@ def send_extras(path):
         print('charging and sound:', e, flush=True)
 
 
-def find(port=PORT):
+def send_tracking(path):
+    while True:
+        try:
+            digest = hashlib.sha256()
+            with find(PORT + 6, 2) as link, open(path, 'rb') as f:
+                while piece := f.read(1 << 20):
+                    digest.update(piece)
+                size = f.tell()
+                link.settimeout(300)
+                link.sendall(digest.digest() + struct.pack('>Q', size))
+                if receive(link, 1) == b'S':
+                    print(f'sending the tracking files: {size >> 20} MiB', flush=True)
+                    f.seek(0)
+                    link.sendfile(f)
+                    print('tracking files:', 'arrived' if receive(link, 1) == b'K' else 'the headset did not take them', flush=True)
+                else:
+                    print('tracking files: the headset has them', flush=True)
+        except (OSError, TypeError) as e:
+            print('tracking files:', e, flush=True)
+        time.sleep(3)
+
+
+def save_reports(folder):
+    while True:
+        try:
+            data = bytearray()
+            with find(PORT + 5, 2) as link:
+                link.settimeout(120)
+                while piece := link.recv(1 << 20):
+                    data += piece
+            if data:
+                path = os.path.join(folder, time.strftime('tracking-%H%M%S.tar.gz'))
+                with open(path, 'wb') as f:
+                    f.write(data)
+                print('report saved:', path, flush=True)
+        except OSError as e:
+            print('report:', e, flush=True)
+        time.sleep(3)
+
+
+def find(port=PORT, pause=0.5):
     while True:
         for index, _ in socket.if_nameindex():
             link = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
@@ -163,7 +210,7 @@ def find(port=PORT):
             link.settimeout(None)
             link.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             return link
-        time.sleep(0.5)
+        time.sleep(pause)
 
 
 def main():
@@ -180,6 +227,9 @@ def main():
     print('log:', logs, flush=True)
     if os.path.isfile(os.environ.get('Q3_EXTRAS', '')):
         threading.Thread(target=send_extras, args=(os.environ['Q3_EXTRAS'],), daemon=True).start()
+    if os.path.isfile(os.environ.get('Q3_TRACKING', '')):
+        threading.Thread(target=send_tracking, args=(os.environ['Q3_TRACKING'],), daemon=True).start()
+    threading.Thread(target=save_reports, args=(logs,), daemon=True).start()
     try:
         while answer(disk, link):
             pass

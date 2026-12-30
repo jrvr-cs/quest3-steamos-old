@@ -18,6 +18,7 @@ wsa883x_dlkm.ko lpass_cdc_dlkm.ko lpass_cdc_rx_macro_dlkm.ko lpass_cdc_tx_macro_
 lpass_cdc_wsa_macro_dlkm.ko lpass_cdc_wsa2_macro_dlkm.ko audpkt_ion_dlkm.ko audio_pkt_dlkm.ko snd-soc-max98388.ko snd-soc-ak4333.ko
 snd-usb-audio-qmi.ko bam_dma.ko slim-qcom-ngd-ctrl.ko machine_dlkm.ko miscfifo.ko dmabuf_reorder.ko powerstate_mgr.ko syncboss_miscfifo.ko
 syncboss_powerstate.ko syncboss_direct_channel.ko syncboss_timesync.ko syncboss_spi.ko meta_swd.ko""".split()
+TRACKING = "camcc-anorak.ko videocc-anorak.ko cdsp-loader.ko qsee_ipc_irq_bridge.ko ipclite.ko synx-driver-v2.ko msm-eva.ko camera.ko".split()
 LEFT_OUT = set("""ufs_qcom ufshcd_crypto_qti qcom_spss spcom spss_utils pdfu_initiator sensorlock llcc_perfmon usb_f_ccid usb_f_cdev
 usb_f_diag usb_f_gsi usb_f_qdss dcc_v2 core_hang_detect qcom_soc_wdt gh_virt_wdt""".split())
 
@@ -29,6 +30,12 @@ def retitle(data):
     return re.sub(rb"Quest(-| )?3S", lambda m: b"Quest" + (m[1] or b"") + b"3", data)
 
 
+def quest3_names(data):
+    new = b"Quest 3 SteamOS"
+    old = b"Quest 3S SteamOS"
+    return data.replace(old + b"\0", new + b"\0\0") if old + b"\0" in data else data
+
+
 def write_parts(folder, name, blob):
     for old in folder.glob(name + ".*"):
         old.unlink()
@@ -37,7 +44,8 @@ def write_parts(folder, name, blob):
 
 
 def archive(pack, files):
-    body = b"".join(pack.newc(n, d, m, 0x7001 + i) for i, (n, (d, m)) in enumerate(files.items()))
+    order = sorted(files.items(), key=lambda f: not f[1][1] & 0o40000 or f[1][1] & 0o100000)
+    body = b"".join(pack.newc(n, d, m, 0x7001 + i) for i, (n, (d, m)) in enumerate(order))
     return gzip.compress(body + pack.newc("TRAILER!!!", b"", 0, 0), 9, mtime=0)
 
 
@@ -84,7 +92,20 @@ def main():
         sys.exit("this kernel lacks: " + " ".join(gone))
     keep += EXTRA
     system["etc/quest3-extra-modules"] = (("\n".join(EXTRA) + "\n").encode(), 0o100644)
-    for name in ("q3extras", "q3headcal"):
+    for name, own in (("usr/share/q3svr/driver_q2hmd.so", pack.driver(program("driver_q2hmd.so"))), ("usr/share/q3svr/libq2vrdisplay.so", program("libq2vrdisplay.so"))):
+        if name not in system:
+            sys.exit(f"{name} is not where it was")
+        system[name] = (quest3_names(own), 0o100644)
+    island = a.upstream / "image" / "src" / "island"
+    for name, data in (("island-inner.sh", retitle(text(a.upstream / "quest3s" / "island-inner.sh"))), ("q2logd.py", text(island / "q2logd.py")),
+                       ("q2ctlinput.py", text(island / "q2ctlinput.py")), ("q2metapose", program("q2metapose")), ("q2/libq2island.so", program("libq2island.so")),
+                       ("q2/q2islandhost", program("q2islandhost")), ("q2/q2haptics", program("q2haptics"))):
+        system[f"etc/q3tracker/{name}"] = (data, 0o100755)
+    system["etc/q3tracker"] = system["etc/q3tracker/q2"] = (b"", 0o40755)
+    lost = [m for m in TRACKING if m not in have]
+    if lost:
+        sys.exit("this kernel lacks: " + " ".join(lost))
+    for name in ("q3extras", "q3headcal", "q3tracking"):
         system[f"etc/{name}"] = (text(PROJECT / "port" / name), 0o100755)
     system["etc/q3stone"] = (program("q3stone"), 0o100755)
     system["lib/modules/modules.load.late"] = (("\n".join(keep) + "\n").encode(), 0o100644)

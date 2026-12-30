@@ -128,7 +128,7 @@ def send(tool, serial, image, log):
 
 def steamos(tool, serial, image, log):
     disk = ROOT / "steamos" / "disk.img"
-    server = subprocess.Popen([sys.executable, str(ROOT / "tools" / "q3s_serve.py"), str(disk)], env={**os.environ, "Q3_LOGS": str(log), "Q3_EXTRAS": str(ROOT / "extras" / "extras.tar")})
+    server = subprocess.Popen([sys.executable, str(ROOT / "tools" / "q3s_serve.py"), str(disk)], env={**os.environ, "Q3_LOGS": str(log), "Q3_EXTRAS": str(ROOT / "extras" / "extras.tar"), "Q3_TRACKING": str(ROOT / "extras" / "tracking.tar")})
     try:
         time.sleep(3)
         if server.poll() is not None:
@@ -157,6 +157,8 @@ def main():
         sys.exit("fastboot was not found")
     if kind == "steamos" and not options.basic and not (ROOT / "extras" / "extras.tar").is_file():
         print("No charging and no sound: run 2-get-firmware.bat again to copy their files from the headset.")
+    if kind == "steamos" and not (ROOT / "extras" / "tracking.tar").is_file():
+        print("No position tracking: run 2-get-firmware.bat again to copy its files from the headset.")
     image = make_image.build(kind, options.basic)
     size = make_image.check(image)
     serial = headset_in_fastboot(tool)

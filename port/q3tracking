@@ -1,0 +1,94 @@
+#!/bin/bash
+H=/opt/q3s
+RUN=/run/q3s
+LOGS=/var/log/q3s
+DRIVERS="camcc-anorak videocc-anorak cdsp-loader qsee_ipc_irq_bridge ipclite synx-driver-v2 msm-eva camera"
+say() { echo "q3s-tracking: $*" > /dev/kmsg; echo "$*"; }
+
+drivers() {
+	local m missing=
+	for m in $DRIVERS; do
+		grep -q "^${m//-/_} " /proc/modules && continue
+		[ -f "$H/modules/$m.ko" ] || { say "driver $m is not in this image"; return 1; }
+		insmod "$H/modules/$m.ko" || { say "driver $m did not load"; return 1; }
+	done
+	for i in {1..50}; do
+		missing=
+		for m in /dev/media0 /dev/video0 /dev/cvp /dev/adsprpc-smd /dev/synx_device /sys/kernel/boot_cdsp/boot; do [ -e $m ] || missing="$missing $m"; done
+		[ -z "$missing" ] && return 0
+		sleep 0.2
+	done
+	say "drivers loaded, but these did not appear:$missing"
+}
+
+files() {
+	Q3_KIND=meta Q3_PORT=10815 Q3_WAIT=${1:-30} Q3_READY=$RUN/meta.ready $H/extras
+	[ -f $H/meta/q2/paths ] || { say "the PC has no tracking files: run 2-get-firmware.bat with the headset in Quest OS, then start SteamOS again"; return 1; }
+	mkdir -p $H/meta/{system,system_ext,vendor,odm,product,apex} $H/persist
+	cp -r $H/tracker/. $H/meta/ && chmod -R a+rX $H/meta && chmod 755 $H/meta/q2metapose $H/meta/q2/q2*
+}
+
+report() {
+	local d
+	d=$(ls -dt $LOGS/island-* 2>/dev/null | head -n 1)
+	mkdir -p $RUN/report && rm -rf $RUN/report/*
+	[ -z "$d" ] || cp -r "$d" $RUN/report/
+	cp $LOGS/metapose.txt $RUN/report/ 2>/dev/null
+	dmesg > $RUN/report/kernel.txt
+	cat /proc/interrupts > $RUN/report/interrupts.txt
+	lsmod > $RUN/report/drivers.txt
+	ls -l /dev/video* /dev/media* /dev/cvp* /dev/synx* > $RUN/report/devices.txt 2>&1
+	find $RUN/report -size +12M -exec sh -c 'tail -c 12000000 "$1" > "$1.end"; rm "$1"' _ {} \;
+	python3 - $RUN/report <<'PY'
+import io, socket, sys, tarfile
+data = io.BytesIO()
+with tarfile.open(fileobj=data, mode="w:gz") as tar:
+    tar.add(sys.argv[1], "tracking")
+server = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"usb0")
+server.bind(("::", 10814))
+server.listen(1)
+server.settimeout(60)
+link, _ = server.accept()
+with link:
+    link.settimeout(60)
+    link.sendall(data.getvalue())
+PY
+}
+
+works() {
+	grep -Eq 'new states/5s [1-9]' $LOGS/metapose.txt 2>/dev/null
+}
+
+try() {
+	exec 9> $RUN/tracking.lock
+	flock -n 9 || { say "the test is already running"; return; }
+	case $(cat /tmp/q2vr/state 2>/dev/null) in running|starting) say "stop SteamVR first"; return ;; esac
+	rm -f /var/lib/q3s/metatracking $LOGS/metapose.txt
+	say "getting Meta's files from the PC"
+	files 30 || return
+	say "loading the camera drivers"
+	systemctl stop q3s-motion
+	if drivers; then
+		say "starting Meta's tracking for 75 seconds: put the headset on in a lit room and look around slowly"
+		bash $H/meta/island-inner.sh test > /dev/null 2>&1
+		if works; then
+			touch /var/lib/q3s/metatracking
+			say "RESULT: position tracking works. SteamVR uses it from now on"
+		else
+			say "RESULT: no head position yet. SteamVR keeps using rotation only"
+		fi
+	fi
+	systemctl start q3s-motion
+	say "sending the report to the PC"
+	report && say "done"
+}
+
+case ${1:-} in
+	drivers) drivers ;;
+	rotation) systemctl "${2:-is-active}" q3s-motion ;;
+	files) files "${2:-30}" ;;
+	test) try ;;
+	*) echo "usage: tracking drivers|files|test|rotation start|stop"; exit 2 ;;
+esac

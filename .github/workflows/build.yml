@@ -16,7 +16,8 @@ permissions:
 
 env:
   KERNEL: 68d9bc7a4b905ebe1da6ff706206949c2ab827f3
-  UPSTREAM: baebcb388fa6bee4a39560dac6c20e3336b87e1b
+  UPSTREAM: f537f214f682c2d6f9e4a617cf422fa76e5a6054
+  VULKAN: v1.4.372
   MAKEVARS: ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- REAL_CC=clang
 
 jobs:
@@ -32,7 +33,7 @@ jobs:
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential bc bison flex libssl-dev libelf-dev binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu \
-            libc6-dev-arm64-cross clang lld git curl cpio rsync kmod python3
+            libc6-dev-arm64-cross clang lld llvm glslang-tools git curl cpio rsync kmod python3
 
       - name: Fetch the Quest 2 and 3S port
         run: |
@@ -48,6 +49,9 @@ jobs:
           aarch64-linux-gnu-gcc -D_GNU_SOURCE -O2 -static -o programs/q3nbd upstream/quest3s/q3nbd.c
           aarch64-linux-gnu-gcc -O2 -static -o programs/qscreen upstream/qscreen/qscreen.c -lm
           sh src/android/build.sh upstream/quest3s/q3stone.c programs/q3stone
+          git clone -q --depth 1 --branch "$VULKAN" https://github.com/KhronosGroup/Vulkan-Headers.git vulkan
+          sh src/vr/build.sh upstream vulkan programs
+          python3 -B upstream/tools/test_driver_load.py programs/driver_q2hmd.so
 
       - name: Fetch Meta's Quest 3 kernel
         run: |

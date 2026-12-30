@@ -14,7 +14,7 @@ DEFAULT = (144, 21.0)
 REQUIRED = {"console": (), "steamos": ("a740v3_sqe.fw", "gmu_gen70200.bin")}
 COMMAND = {
     "console": "panic=10 loglevel=7 quest3_steamos=console",
-    "steamos": "panic=10 loglevel=7 printk.devkmsg=on systemd.log_target=kmsg q3s_rootdev=nbd0 q3s_vrauto=0 q3s_gpudcvs=1 q3s_mon=60 quest3_steamos=steamos",
+    "steamos": "panic=10 loglevel=7 printk.devkmsg=on systemd.log_target=kmsg q3s_rootdev=nbd0 q3s_vrauto=0 q3s_minutes=180 q3s_gpudcvs=1 q3s_mon=60 quest3_steamos=steamos",
 }
 
 

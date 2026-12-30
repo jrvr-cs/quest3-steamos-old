@@ -1,5 +1,7 @@
 import ctypes
+import functools
 import gzip
+import hashlib
 import io
 import math
 import mmap
@@ -25,6 +27,7 @@ import common
 import extras
 import make_image
 import q3s_serve
+import tracking
 
 
 def entries(blob):
@@ -249,6 +252,7 @@ class Panel:
         return 0
 
 
+@functools.lru_cache
 def steamos_files():
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "a740v3_sqe.fw").write_bytes(b"x")
@@ -310,7 +314,7 @@ def run_display_service(source, room):
 
 def test_display_service():
     source = display_service()
-    with tempfile.TemporaryDirectory() as room:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as room:
         old = source.replace("if quest3: ALWAYS[", "if False: ALWAYS[")
         assert old != source
         panel, answer, buffers, frames, log = run_display_service(old, room)
@@ -504,6 +508,135 @@ def test_head_tracking():
         assert first[2] < -0.99 and abs(first[1]) < 0.05, first
         assert last[0] < -0.98 and abs(last[1]) < 0.05, last
         assert pose.read(time.time() + 5) is None
+        raw = bytearray(4096)
+        struct.pack_into("<I8d", raw, 0, 2, *([0.0] * 8))
+        struct.pack_into("<8d", raw, 8, 1.0, 0.0, 0.0, 0.0, time.monotonic(), 0.0, 0.0, 0.0)
+        raw[96:100] = b"META"
+        struct.pack_into("<d", raw, 104, time.monotonic())
+        Path(room, "meta").write_bytes(raw)
+        meta = head["Head"](room + "/meta")
+        meta.moved()
+        assert meta.live and meta.now[0] > 0.999
+        time.sleep(0.4)
+        meta.moved()
+        assert meta.live and meta.now[0] > 0.999
+        meta.seen -= 3
+        meta.moved()
+        assert not meta.live and meta.now == head["Head"].STILL
+
+
+class FakeQuest(FakeHeadset):
+    def index(self, roots):
+        return {p: d if isinstance(d, str) else None for p, d in self.all.items() if any(p == r or p.startswith(r + "/") for r in roots)}
+
+    def shell(self, command):
+        if command.startswith("ls /vendor/firmware"):
+            return "\n".join(p.rsplit("/", 1)[1] for p in self.all if p.startswith("/vendor/firmware/"))
+        return "/apex/com.android.vndk.v34\n" if "vndk" in command else ""
+
+    def sizes(self, paths):
+        return {p: 1 for p in paths if p in self.all}
+
+    def read(self, paths):
+        return {p: self.all[p] for p in paths if isinstance(self.all.get(p), bytes)}
+
+
+def test_tracking_collection():
+    bionic = "/apex/com.android.runtime/lib64/bionic/libc.so"
+    files = {bionic: elf(), "/system/lib64/libc.so": bionic, "/odm/bin/trackingservice": elf("libc.so", "libossdk.oculus.so"),
+             "/odm/lib64/libtrackingengines.so": elf("libc.so"), "/odm/lib64/libossdk.oculus.so": elf(), "/odm/lib64/libripcmanager.oculus.so": elf(),
+             "/system_ext/lib64/libripcclient.oculus.so": elf(extra=tracking.RIPC_WAIT), "/vendor/lib64/com.qti.settings.eureka.so": elf(),
+             "/odm/bin/hw/vendor.oculus.hardware.sensors@1.0-service": elf("libsyncboss.so"), "/odm/lib64/libsyncboss.so": elf("libQSEEComAPI.so"),
+             "/vendor/lib64/libQSEEComAPI.so": elf(), "/odm/bin/hw/hotplugd": elf(), "/odm/etc/camera/tuning.bin": b"t", "/odm/etc/camera/syncboss.bin": b"never",
+             "/odm/etc/vintf/manifest.xml": b"<manifest><hal><name>vendor.oculus.hardware.sensors</name></hal><hal><name>vendor.oculus.fwupdate</name></hal></manifest>",
+             "/vendor/firmware/cdsp.mdt": b"c", "/vendor/firmware/evass.mbn": b"e", "/vendor/firmware/attestation64.mbn": b"never", "/vendor/firmware/syncboss.bin": b"never",
+             "/persist/calibration/camera_calibration.json": b"{}", "/persist/data/key": b"never", "/system/etc/iot": "/odm/etc/iot", "/odm/etc/iot/m.bin": b"m"}
+    got, report = tracking.collect(FakeQuest(files), lambda line: None)
+    assert got["meta/system/lib64/libc.so"] == bionic and got["meta" + bionic] == files[bionic]
+    assert {"meta/odm/bin/trackingservice", "meta/odm/lib64/libsyncboss.so", "meta/vendor/lib64/com.qti.settings.eureka.so", "meta/odm/etc/camera/tuning.bin",
+            "meta/odm/etc/iot/m.bin", "firmware/cdsp.mdt", "firmware/evass.mbn", "persist/calibration/camera_calibration.json", "meta/q2/paths"} <= set(got)
+    assert got["meta/system_ext/lib64/libripcclient.oculus.so"].endswith(tracking.RIPC_SHORT)
+    assert b"sensors" in got["meta/odm/etc/vintf/manifest.xml"] and b"fwupdate" not in got["meta/odm/etc/vintf/manifest.xml"]
+    assert not [n for n, d in got.items() if d == b"never" or "hotplug" in n or "QSEE" in n], sorted(got)
+    assert any("libQSEEComAPI" in line for line in report)
+    return got
+
+
+def test_tracking_link():
+    got = test_tracking_collection()
+    with tempfile.TemporaryDirectory() as room:
+        packed = Path(room, "tracking.tar")
+        with open(packed, "wb") as f:
+            tracking.archive(got, f)
+        home = Path(room, "q3s")
+        home.mkdir()
+        receiver = program_file("q3extras")
+        receiver.update(HOME=str(home), READY=f"{room}/run/ready", KIND="meta")
+        blob = packed.read_bytes()
+        for answer in ("arrived", "already"):
+            near, far = socket.socketpair()
+            head = hashlib.sha256(blob).digest() + struct.pack(">Q", len(blob))
+            sender = threading.Thread(target=lambda: (near.sendall(head), near.recv(1) == b"S" and (near.sendall(blob), near.recv(1))))
+            sender.start()
+            with far, near:
+                assert answer in receiver["serve"](far)
+                sender.join(10)
+            receiver["ready"]()
+        assert os.readlink(home / "meta/system/lib64/libc.so") == "/apex/com.android.runtime/lib64/bionic/libc.so"
+        assert (home / "firmware/cdsp.mdt").read_bytes() == b"c" and (home / "persist/calibration/camera_calibration.json").exists()
+        assert (home / "meta/odm/bin/trackingservice").stat().st_mode & 0o111 and not (home / "android").exists()
+
+
+def test_vr_files():
+    files = steamos_files()
+    driver, layer = files["usr/share/q3svr/driver_q2hmd.so"][0], files["usr/share/q3svr/libq2vrdisplay.so"][0]
+    assert b"Q2VR_Q3_TILT" in driver and b"Quest 3 SteamOS\0" in driver and b"4128x2208" in layer
+    init = files["init.q3s"][0].decode()
+    assert "Q2VR_QUEST3=1" in init and "SteamVR is not ported" not in files["etc/q3s"][0].decode()
+    assert {f"etc/q3tracker/{n}" for n in ("island-inner.sh", "q2metapose", "q2logd.py", "q2ctlinput.py", "q2/libq2island.so", "q2/q2islandhost", "q2/q2haptics")} <= set(files)
+    guard = files["etc/q3tracker/q2/libq2island.so"][0]
+    for name in ("syncboss packet", "syncboss_input_update_firmware", "syncboss_reset_to_spl", "syncboss_fpga_erase_flash", "syncboss_write_provisioning_data"):
+        assert name.encode() in guard, name
+    for name in ("etc/q3tracking", "etc/q3tracker/island-inner.sh"):
+        subprocess.run(["bash", "-n"], input=files[name][0], check=True)
+    for name in ("syncboss_spi.ko", "meta_swd.ko"):
+        assert b"refused (Quest 3" in files[f"lib/modules/{name}"][0], name
+
+
+def test_vr_start():
+    init = steamos_files()["init.q3s"][0].decode()
+    begin = init.index("if [ -e /opt/q3s/quest3 ]; then   # Quest 3: two panels")
+    part = init[init.index("\n", begin) + 1:init.index('elif [ "$LVL" -lt 5 ]', begin)]
+    with tempfile.TemporaryDirectory() as room:
+        Path(room, "scale").touch()
+        script = part.replace("/run/q3skms.scale", f"{room}/scale").replace("/var/lib/q3s/", f"{room}/").replace("/proc/cmdline", f"{room}/cmdline")
+
+        def start(percent, command, lens=None):
+            Path(room, "cmdline").write_text(command)
+            if lens:
+                Path(room, "quest3-lens").write_text(lens)
+            text = subprocess.run(["bash", "-c", f'L() {{ :; }}; LVL=0; PSCALE={percent}\n{script}\necho "$DISPENV"'], capture_output=True, text=True, check=True).stdout
+            return dict(w.split("=", 1) for w in text.split() if "=" in w)
+
+        usual = start(80, "a quest3_shift=144 quest3_tilt=21.0")
+        assert (usual["Q2VR_DISPLAY_W"], usual["Q2VR_DISPLAY_H"], usual["Q2VR_Q3_SHIFT"], usual["Q2VR_Q3_TILT"], usual["Q2VR_Q3_FOCALPX"]) == ("3296", "1764", "144", "21000", "1434"), usual
+        other = start(100, "quest3_shift=10 quest3_tilt=1", "tilt=20.5\ninward=0.003\nk1 = 0.4\n")
+        assert (other["Q2VR_DISPLAY_W"], other["Q2VR_Q3_SHIFT"], other["Q2VR_Q3_TILT"], other["Q2VR_Q3_K1"]) == ("4128", "144", "20500", "400"), other
+
+
+def test_pointer():
+    space = {"__name__": "remote"}
+    exec(compile(steamos_files()["etc/q3s-remote"][0], "remote", "exec"), space)
+    with tempfile.TemporaryDirectory() as room:
+        pointer = space["Pointer"](f"{room}/p", f"{room}/active")
+        state = lambda: struct.unpack_from("<5d", Path(room, "p").read_bytes(), 8)
+        assert not pointer.take("m", ["1", "1"], 100, 100) and not pointer.take("b", ["1", "1"], 100, 100)
+        Path(room, "active").touch()
+        assert pointer.take("m", ["0", "0"], 100, 100) and state()[0] > 0 and state()[1] > 0
+        assert pointer.take("b", ["1", "1"], 100, 100) and state()[2] == 1
+        Path(room, "active").unlink()
+        assert pointer.take("b", ["1", "0"], 100, 100) and state()[2] == 0
+        assert not pointer.take("k", ["Return", "1"], 100, 100)
 
 
 if __name__ == "__main__":
