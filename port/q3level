@@ -1,0 +1,172 @@
+#!/usr/bin/python3 -u
+import json
+import math
+import mmap
+import os
+import select
+import struct
+import sys
+import time
+
+POSE = "/dev/shm/q2pose"
+CALIBRATION = "/opt/q3s/persist/calibration/imu_calibration.json"
+G = 9.80665
+STILL = 3.0
+WINDOW = 0.4
+LONGEST = 1200
+
+
+def rows(q):
+    w, x, y, z = q
+    return ((1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)), (2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)), (2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)))
+
+
+def times(m, v):
+    return [sum(m[i][j] * v[j] for j in range(3)) for i in range(3)]
+
+
+def untrimmed(q, down):
+    if not down or not -21 < down < 21:
+        return q
+    w, x, y, z = q
+    c, s = math.cos(math.radians(down / 2)), math.sin(math.radians(down / 2))
+    return w * c - x * s, w * s + x * c, y * c + z * s, z * c - y * s
+
+
+def records(data):
+    at = 0
+    while len(data) - at >= 3:
+        version, size, driver = data[at:at + 3]
+        if {2: 12, 3: 21}.get(version) != size:
+            return
+        at += size
+        if driver:
+            at += 8
+            continue
+        if len(data) - at < 3:
+            return
+        kind, _, size = data[at:at + 3]
+        at += 3
+        if len(data) - at < size:
+            return
+        yield kind, data[at:at + size]
+        at += size
+
+
+def solve(a, b):
+    n = len(b)
+    m = [list(a[i]) + [b[i]] for i in range(n)]
+    for i in range(n):
+        k = max(range(i, n), key=lambda r: abs(m[r][i]))
+        if abs(m[k][i]) < 1e-9:
+            return None
+        m[i], m[k] = m[k], m[i]
+        for r in range(n):
+            if r != i:
+                f = m[r][i] / m[i][i]
+                m[r] = [x - f * y for x, y in zip(m[r], m[i])]
+    return [m[i][n] / m[i][i] for i in range(n)]
+
+
+def fit(moments):
+    a, b = [[0.0] * 5 for _ in range(5)], [0.0] * 5
+    for _, q, v in moments:
+        r = rows(q)
+        seen = times(r, v)
+        for axis, column in ((0, 0), (1, None), (2, 1)):
+            line = [0.0] * 5
+            if column is not None:
+                line[column] = 1.0
+            line[2:] = r[axis]
+            value = seen[axis] - (G if axis == 1 else 0.0)
+            for i in range(5):
+                b[i] += line[i] * value
+                for j in range(5):
+                    a[i][j] += line[i] * line[j]
+    for i in range(2, 5):
+        a[i][i] += 0.02 * len(moments)
+    x = solve(a, b)
+    if not x:
+        return None
+    return math.degrees(math.atan2(math.hypot(x[0], x[1]), G)), math.degrees(math.atan2(-x[0], -x[1])), x[2:]
+
+
+def lean(q, v):
+    x, y, z = times(rows(q), v)
+    return math.degrees(math.atan2(math.hypot(x, z), y))
+
+
+def yaw(q):
+    x, _, z = (r[2] for r in rows(q))
+    return math.degrees(math.atan2(x, z))
+
+
+class Head:
+    def __init__(self, path=POSE):
+        with open(path, "rb") as f:
+            self.map = mmap.mmap(f.fileno(), 4096, access=mmap.ACCESS_READ)
+
+    def now(self):
+        for _ in range(50):
+            data = self.map[:248]
+            if data[:4] == self.map[:4] and not data[0] & 1:
+                return untrimmed(struct.unpack_from("<4d", data, 8), struct.unpack_from("<d", data, 240)[0]) if data[96:100] == b"META" else None
+        return None
+
+
+def say(text):
+    print(text)
+    try:
+        with open("/dev/kmsg", "w") as f:
+            f.write(f"q3s-level: {text}\n")
+    except OSError:
+        pass
+
+
+def main(log):
+    with open(CALIBRATION) as f:
+        c = json.load(f)["ImuCalibration"]
+    c = (c[0] if isinstance(c, list) else c)["Accelerometer"]
+    m = [c["RectificationMatrix"][3 * i:3 * i + 3] for i in range(3)]
+    offset = c["Offset"]["ConstantOffset"]
+    head, stream = Head(), os.open("/dev/syncboss_stream0", os.O_RDONLY)
+    began = told = time.monotonic()
+    window, moments, new = [], [], 0
+    out = open(log, "w")
+    while time.monotonic() - began < LONGEST:
+        if select.select([stream], [], [], 1.0)[0]:
+            for kind, data in records(os.read(stream, 65536)):
+                if kind != 0x50 or len(data) != 22:
+                    continue
+                _, ax, ay, az, gx, gy, gz, _ = struct.unpack("<Q7h", data)
+                turn = math.sqrt(gx * gx + gy * gy + gz * gz) / 16.384
+                if turn > STILL:
+                    window = []
+                    continue
+                window.append((ax / 4096 * G, ay / 4096 * G, az / 4096 * G))
+        now = time.monotonic()
+        if len(window) > WINDOW * 800:
+            q = head.now()
+            raw = [sum(s[i] for s in window) / len(window) for i in range(3)]
+            window = []
+            v = [a - b for a, b in zip(times(m, raw), offset)]
+            size = math.sqrt(sum(x * x for x in v))
+            if q and abs(size - G) < 0.3:
+                moments.append((now, q, v))
+                new += 1
+                out.write(f"{now:.2f} " + " ".join(f"{x:.5f}" for x in (*q, *v)) + "\n")
+                out.flush()
+        if now - told > 20:
+            told = now
+            recent = [x for x in moments if now - x[0] < 60]
+            if new and recent:
+                leans = sorted(lean(q, v) for _, q, v in recent)
+                spread = max(yaw(q) for _, q, _ in recent) - min(yaw(q) for _, q, _ in recent)
+                found = fit(recent) if len(recent) > 8 and spread > 40 else None
+                say(f"the tracker's upright is {leans[len(leans) // 2]:.2f} degrees from the motion sensor's (over {len(recent)} still moments)" +
+                    (f"; the world itself leans {found[0]:.2f} degrees towards {found[1]:.0f}, sensor offset " + " ".join(f"{x:.2f}" for x in found[2]) if found else ""))
+            new = 0
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

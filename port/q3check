@@ -1,5 +1,4 @@
 #!/usr/bin/python3 -u
-import glob
 import json
 import mmap
 import os
@@ -12,8 +11,8 @@ import q3look
 
 POSE, WARP, ASK, SHOT = "/dev/shm/q2pose", "/dev/shm/q2tw", "/dev/shm/q3shot.ask", "/dev/shm/q3shot.%d"
 RUN = "/run/q3s"
-PATTERN, STILL, HIDDEN, EYES, NOTICE = f"{RUN}/pattern", f"{RUN}/still", f"{RUN}/hidden", f"{RUN}/eyes.on", f"{RUN}/notice"
-CLOCK, WHY = "/sys/class/kgsl/kgsl-3d0/min_clock_mhz", "/dev/shm/q3shot.why"
+PATTERN, STILL, HIDDEN, RATE, EYES, NOTICE = f"{RUN}/pattern", f"{RUN}/still", f"{RUN}/hidden", f"{RUN}/rate", f"{RUN}/eyes.on", f"{RUN}/notice"
+WHY = "/dev/shm/q3shot.why"
 MAGIC = 0x51335348
 
 
@@ -25,8 +24,7 @@ def put(path, text):
             pass
         return
     with open(path, "w") as f:
-        if not path.startswith("/sys/"):
-            os.fchmod(f.fileno(), 0o644)
+        os.fchmod(f.fileno(), 0o644)
         f.write(text)
 
 
@@ -96,49 +94,8 @@ def speed(seconds):
     return {"gpu": round(sum(taken) / len(taken), 2), "pictures": round((last - first) / (time.monotonic() - began), 1), "light": round(light * 1000, 1)}
 
 
-def busses():
-    found = {}
-    for base in glob.glob("/sys/devices/system/cpu/bus_dcvs/*/") + glob.glob("/sys/class/devfreq/*/"):
-        values = {}
-        for name in ("available_frequencies", "cur_freq", "min_freq", "max_freq", "boost_freq", "governor"):
-            for path in glob.glob(base + name) + glob.glob(base + "*/" + name):
-                try:
-                    with open(path) as f:
-                        values[path[len(base):]] = f.read().strip()[:300]
-                except OSError:
-                    pass
-        found[base] = values
-    return found
-
-
-def hurry(before=None):
-    changed = {}
-    for base in glob.glob("/sys/devices/system/cpu/bus_dcvs/*/"):
-        try:
-            with open(base + "boost_freq") as f:
-                old = f.read().strip()
-            if before is None:
-                with open(base + "available_frequencies") as f:
-                    new = max(f.read().split(), key=int)
-            else:
-                new = before.get(base)
-            if new:
-                put(base + "boost_freq", new)
-                changed[base] = old
-        except (OSError, ValueError):
-            pass
-    return changed
-
-
-def clock(value):
-    try:
-        put(CLOCK, value)
-    except OSError:
-        pass
-
-
 def main(folder):
-    shots, speeds, eyes, changed = [], [], os.path.exists(EYES), {}
+    shots, speeds, eyes = [], [], os.path.exists(EYES)
 
     def measure(name):
         time.sleep(1.5)
@@ -162,7 +119,6 @@ def main(folder):
             place = f.read().split()
         put(PATTERN, None)
         recorder.on = False
-        found = busses()
         measure("SteamVR")
         put(EYES, "")
         time.sleep(8)
@@ -173,21 +129,16 @@ def main(folder):
         put(STILL, "")
         measure("picture not renewed")
         put(STILL, None)
-        changed = hurry()
-        measure("fast memory")
-        hurry(changed)
-        changed = {}
-        clock("690")
-        measure("GPU at 690 MHz")
-        clock("640")
+        put(RATE, "15")
+        measure("15 pictures a second")
+        put(RATE, None)
         measure("room view again")
         with open(f"{folder}/check.json", "w") as f:
-            json.dump({"shots": shots, "speeds": speeds, "place": place, "busses": found}, f, indent=1)
+            json.dump({"shots": shots, "speeds": speeds, "place": place}, f, indent=1)
         notice("Done, thank you.", 4)
     finally:
         recorder.on = False
-        hurry(changed)
-        for path in (PATTERN, STILL, HIDDEN, ASK):
+        for path in (PATTERN, STILL, HIDDEN, RATE, ASK):
             put(path, None)
         put(EYES, "" if eyes else None)
         if os.path.exists(WHY):

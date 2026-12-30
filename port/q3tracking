@@ -49,7 +49,7 @@ report() {
 	d=$(ls -dt $LOGS/island-* 2>/dev/null | head -n 1)
 	mkdir -p $RUN/report && rm -rf $RUN/report/*
 	[ -z "$d" ] || cp -r "$d" $RUN/report/
-	cp $LOGS/metapose.txt $RUN/report/ 2>/dev/null
+	cp $LOGS/metapose.txt $LOGS/level.txt $RUN/report/ 2>/dev/null
 	dmesg > $RUN/report/kernel.txt
 	cat /proc/interrupts > $RUN/report/interrupts.txt
 	lsmod > $RUN/report/drivers.txt
@@ -78,7 +78,7 @@ works() {
 }
 
 live() {
-	local tries=0 began worked quiet i
+	local tries=0 began worked quiet i level=
 	[ -e /var/lib/q3s/metatracking ] || { say "rotation only: 'Test position tracking' turns position tracking on"; return; }
 	exec 9> $RUN/tracking.lock
 	flock -w 5 9 || { say "something else uses the cameras"; return; }
@@ -94,13 +94,18 @@ live() {
 		bash $H/meta/island-inner.sh live 9>&- < /dev/null > /dev/null 2>&1
 		while sleep 2; systemctl is-active -q q3s-meta; do
 			if works; then
-				[ -n "$worked" ] || say "position tracking works after $((SECONDS-began)) s"
+				[ -n "$worked" ] || {
+					say "position tracking works after $((SECONDS-began)) s"
+					python3 $H/meta/q3level $LOGS/level.txt 9>&- > /dev/null 2> $LOGS/level.err < /dev/null & level=$!
+				}
 				worked=1 quiet=0
 			elif [ -n "$worked" ] || [ $((SECONDS-began)) -gt 90 ]; then
 				quiet=$((quiet+1))
 				[ $quiet -lt 10 ] || { say "no new head positions for 20 s"; systemctl stop q3s-meta; }
 			fi
 		done
+		[ -z "$level" ] || kill $level 2>/dev/null
+		level=
 		[ $((SECONDS-began)) -lt 300 ] || tries=0
 		tries=$((tries+1))
 		systemctl start q3s-motion

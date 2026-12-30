@@ -14,7 +14,7 @@ ICD = "/opt/q2gpu/share/vulkan/icd.d/freedreno_icd.aarch64.json"
 MAGIC = 0x59453351
 HEAD = 4096
 KEY = b"quest3.room"
-NOTICE, PATTERN, STILL, HIDDEN = "/run/q3s/notice", "/run/q3s/pattern", "/run/q3s/still", "/run/q3s/hidden"
+NOTICE, PATTERN, STILL, HIDDEN, RATE = "/run/q3s/notice", "/run/q3s/pattern", "/run/q3s/still", "/run/q3s/hidden", "/run/q3s/rate"
 PLACED = "/dev/shm/q3pattern"
 BOARD, BOARD_WIDTH, BOARD_AWAY, APART, DOT = 1024, 2.0, 1.5, 0.75, 0.025
 PAPER = 1024, 384
@@ -29,6 +29,14 @@ def turned(q, v):
     w, x, y, z = q
     tx, ty, tz = 2 * (y * v[2] - z * v[1]), 2 * (z * v[0] - x * v[2]), 2 * (x * v[1] - y * v[0])
     return (v[0] + w * tx + y * tz - z * ty, v[1] + w * ty + z * tx - x * tz, v[2] + w * tz + x * ty - y * tx)
+
+
+def untrimmed(q, down):
+    if not down or not -21 < down < 21:
+        return q
+    w, x, y, z = q
+    c_, s = math.cos(math.radians(down / 2)), math.sin(math.radians(down / 2))
+    return w * c_ - x * s, w * s + x * c_, y * c_ + z * s, z * c_ - y * s
 
 
 def placed(q, p):
@@ -50,7 +58,7 @@ class Poses:
                 return
         for _ in range(50):
             a = self.map[:4]
-            data = self.map[:112]
+            data = self.map[:248]
             if a == self.map[:4] and not a[0] & 1:
                 break
         else:
@@ -59,7 +67,7 @@ class Poses:
             return
         when, = struct.unpack_from("<d", data, 104)
         if not self.kept or when > self.kept[-1][0]:
-            self.kept.append((when, struct.unpack_from("<4d", data, 8), struct.unpack_from("<3d", data, 72)))
+            self.kept.append((when, untrimmed(struct.unpack_from("<4d", data, 8), struct.unpack_from("<d", data, 240)[0]), struct.unpack_from("<3d", data, 72)))
         elif when < self.kept[-1][0] - 1:
             self.kept.clear()
 
@@ -243,7 +251,7 @@ class Overlay:
         self.texture = self.fn(60, u32, u64, ptr)
         self.raw = self.fn(62, u32, u64, ptr, u32, u32, u32)
         self.shown = False
-        os.environ.update(VK_ICD_FILENAMES=ICD, Q2VR_LAYER="1", Q2VR_LOGDIR="1", Q2VR_STATUS="0", Q2VR_EXTTRACE="0", Q2VR_EXTLINEAR="0")
+        os.environ.update(VK_ICD_FILENAMES=ICD, TU_DEBUG="hiprio", Q2VR_LAYER="1", Q2VR_LOGDIR="1", Q2VR_STATUS="0", Q2VR_EXTTRACE="0", Q2VR_EXTLINEAR="0")
         c.CDLL("libvulkan.so.1", mode=c.RTLD_GLOBAL)
         self.vulkan = c.CDLL(next(iter(glob.glob("/usr/lib/q*apps/lib*tex.so"))))
         prefix = "q2tex" if hasattr(self.vulkan, "q2tex_init") else "q3stex"
@@ -281,9 +289,17 @@ def steamvr():
     return subprocess.run(["pgrep", "-x", "vrcompositor"], stdout=subprocess.DEVNULL).returncode == 0
 
 
+def limit():
+    try:
+        with open(RATE) as f:
+            return 0.9 / max(float(f.read()), 1.0)
+    except (OSError, ValueError):
+        return 0.0
+
+
 def main():
     pictures, poses, overlay, notice, pattern = Pictures(), Poses(), None, None, None
-    looked = said = read = 0.0
+    looked = said = read = last = pause = 0.0
     drawn = 0
     print("room view: waiting for the cameras")
     while True:
@@ -304,14 +320,16 @@ def main():
             read = now
             notice.step()
             pattern.step(poses.at(now))
+            pause = limit()
         poses.note()
         new = pictures.next()
         if new and os.path.exists(HIDDEN):
             overlay.clear()
-        elif new and os.path.exists(STILL):
+        elif new and (os.path.exists(STILL) or now - last < pause):
             time.sleep(0.004)
         elif new:
             w, h, at, when = new
+            last = now
             overlay.draw(c.addressof(c.c_char.from_buffer(pictures.map, at)), w, h, poses.at(when))
             drawn += 1
             if now - said > 5:

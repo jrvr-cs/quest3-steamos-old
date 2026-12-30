@@ -1023,7 +1023,7 @@ def test_picture_check():
     ahead = q3view.turned((math.cos(a / 2), 0, math.sin(a / 2), 0), (0, 0, -1.5))
     assert all(abs(m[4 * i + 3] - (1, 2, 3)[i] - ahead[i]) < 1e-9 for i in range(3)) and abs(m[0] - math.cos(a)) < 1e-9 and abs(m[2] - math.sin(a)) < 1e-9
     with tempfile.TemporaryDirectory() as room:
-        for name in ("POSE", "WARP", "ASK", "PATTERN", "STILL", "HIDDEN", "EYES", "NOTICE", "CLOCK", "WHY"):
+        for name in ("POSE", "WARP", "ASK", "PATTERN", "STILL", "HIDDEN", "RATE", "EYES", "NOTICE", "WHY"):
             setattr(q3check, name, f"{room}/{name}")
         q3check.SHOT = f"{room}/shot%d"
         source = Path(PROJECT / "port/q3check").read_text()
@@ -1058,10 +1058,49 @@ def test_picture_check():
             thread.join()
         result = json.loads((folder / "check.json").read_text())
         assert len(result["shots"]) == 15 and all(s and s["ok"] and s["q"] == [1, 0, 0, 0] and s["p"][1] == 1.5 and s["turn"][8] == 1 for s in result["shots"]), result["shots"][:2]
-        assert [p for _, p in seen].count("world") == 12 and len(result["speeds"]) == 7 and result["speeds"][0]["gpu"] == 8.5
+        assert [p for _, p in seen].count("world") == 12 and len(result["speeds"]) == 6 and result["speeds"][0]["gpu"] == 8.5
         assert len((folder / "head.txt").read_text().splitlines()) > 20 and (folder / "picture14.jpg").stat().st_size == 1
-        assert not any(os.path.exists(f"{room}/{n}") for n in ("ASK", "PATTERN", "STILL", "HIDDEN", "EYES")) and Path(room, "CLOCK").read_text() == "640"
+        assert not any(os.path.exists(f"{room}/{n}") for n in ("ASK", "PATTERN", "STILL", "HIDDEN", "RATE", "EYES"))
         assert "/run/q3s" in source
+
+
+def test_level():
+    q3level, q3view, q3room = program("q3level"), program("q3view"), program("q3room")
+    def turn(axis, degrees):
+        h = math.radians(degrees) / 2
+        return tuple([math.cos(h)] + [math.sin(h) if i == axis else 0.0 for i in range(3)])
+    def mul(a, b):
+        return (a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3], a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+                a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1], a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0])
+    q = mul(turn(1, 40), turn(0, -12))
+    for undo in (q3level.untrimmed, q3view.untrimmed):
+        assert max(abs(x - y) for x, y in zip(undo(mul(q, turn(0, -7.5)), 7.5), q)) < 1e-9 and undo(q, 0.0) == q
+    offset, leaning, moments = (0.1, -0.05, 0.08), 2.0, []
+    for i in range(40):
+        q = mul(turn(1, -90 + 4.5 * i), mul(turn(0, -20 + (i * 7) % 30), turn(2, (i * 5) % 11 - 5)))
+        true_up = (0.0, math.cos(math.radians(leaning)) * q3level.G, -math.sin(math.radians(leaning)) * q3level.G)
+        rows = q3level.rows(q)
+        moments.append((0, q, [sum(rows[j][k] * true_up[j] for j in range(3)) + offset[k] for k in range(3)]))
+    size, towards, found = q3level.fit(moments)
+    assert abs(size - leaning) < 0.15 and abs(towards) < 5 and max(abs(a - b) for a, b in zip(found, offset)) < 0.03, (size, towards, found)
+    data = struct.pack("<Q7h", 1, 1, 2, 3, 4, 5, 6, 7)
+    stream = bytes([3, 21, 0]) + bytes(18) + bytes([0x50, 0, 22]) + data + bytes([3, 21, 1]) + bytes(18 + 8) + bytes([2, 12, 0]) + bytes(9) + bytes([0x8f, 0, 2]) + b"ab"
+    assert list(q3level.records(stream)) == [(0x50, data), (0x8f, b"ab")] and list(q3level.records(stream[:30])) == []
+    files, told = {}, []
+    leveler = q3room.Leveler(lambda text, seconds: told.append(text), files.__setitem__, 0.0)
+    look = lambda tilt=0.0, pressed=0: types.SimpleNamespace(tilt=tilt, pressed=pressed)
+    leveler.begin(10.0)
+    leveler.step(look(), 11.0)
+    leveler.step(look(1.0), 11.1)
+    leveler.step(look(1.0), 11.2)
+    leveler.step(look(1.0), 11.5)
+    assert files[q3room.PITCH] == "1.0\n" and "+1.0 degrees" in told[-1], (files, told)
+    leveler.step(look(-1.0), 12.0)
+    assert files[q3room.PITCH] == "0.5\n"
+    leveler.step(look(0, q3room.B), 12.1)
+    assert files[q3room.PITCH] == "0.0\n" and leveler.on
+    leveler.step(look(0, q3room.A), 12.2)
+    assert not leveler.on
 
 
 def test_last_words():

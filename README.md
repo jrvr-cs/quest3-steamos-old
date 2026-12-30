@@ -94,6 +94,10 @@ SteamVR has to guess where your head will be when a picture lights up, and that 
 
 Let the headset start Quest OS and run `5-boot-steamos.bat` again without restarting it in between. Before it goes to the bootloader, the program copies the reason for the last restart, and the last kernel messages if the headset kept them, to `logs` (`last-restart`).
 
+### Level the view
+
+If the world tilts a little when you turn your head: press **Level the view** in the PC window while SteamVR runs, look straight ahead, turn your head left and right, and move the right thumbstick up or down until it stays level. A keeps it, B goes back to 0. The value is in `/var/lib/q3s/view_pitch`, in degrees. The window of `5-boot-steamos.bat` also shows how far the tracker's idea of upright is from the motion sensor's (`q3s-level`).
+
 ### Boundary
 
 SteamVR shows walls when you come near the edge of a 2 x 2 m square around the place where you were when it started. The square knows nothing about your room. To set the real edge, hold both thumbsticks in for 3 seconds while SteamVR runs, or press **Draw the boundary** in the PC window. The steps show in the headset:

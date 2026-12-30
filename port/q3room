@@ -7,10 +7,10 @@ import sys
 import time
 
 POSE, BUTTONS, HAPTIC, AREA = "/dev/shm/q2pose", "/dev/shm/q2ctl", "/dev/shm/q2haptic", "/dev/shm/q3area"
-EYES, DRAW, TUNE, FLOOR, NOTICE = "/run/q3s/eyes.on", "/run/q3s/draw", "/run/q3s/tune", "/run/q3smetafloor", "/run/q3s/notice"
+EYES, DRAW, TUNE, LEVEL, FLOOR, NOTICE = "/run/q3s/eyes.on", "/run/q3s/draw", "/run/q3s/tune", "/run/q3s/level", "/run/q3smetafloor", "/run/q3s/notice"
 PICTURES = "/dev/shm/q3eyes"
 AIM, LAG, LATE = "/dev/shm/q3aim", "/dev/shm/q3lag", "/var/lib/q3s/tw"
-AHEAD = "/var/lib/q3s/lookahead"
+AHEAD, PITCH = "/var/lib/q3s/lookahead", "/var/lib/q3s/view_pitch"
 CLOCK = "/sys/class/kgsl/kgsl-3d0/min_clock_mhz"
 SIZE = "/var/lib/q3s/area"
 STATE = "/tmp/q3svr/state"
@@ -188,6 +188,30 @@ class Tuner:
             self.show()
 
 
+class Leveler(Tuner):
+    FURTHEST = 15.0
+
+    def show(self):
+        self.tell(f"Level the view: {self.value:+.1f} degrees\nLook straight ahead. Turn your head left and right.\nRight stick up or down, a little at a time,\nuntil the world no longer tilts.\nA keeps it. B goes back to 0.", PATIENCE)
+
+    def step(self, look, now):
+        if look.pressed & B and self.value:
+            self.set(0.0, now)
+        elif look.pressed & A or now > self.until:
+            self.on = False
+            self.tell(f"Saved: {self.value:+.1f} degrees", 3)
+        elif abs(look.tilt) < 0.4:
+            self.next = min(self.next, now)
+        elif abs(look.tilt) > 0.6 and now >= self.next:
+            self.set(round(max(-self.FURTHEST, min(self.FURTHEST, self.value + (0.5 if look.tilt > 0 else -0.5))), 1), now)
+            self.next = now + 0.25
+
+    def set(self, value, now):
+        self.value, self.until = value, now + PATIENCE
+        self.write(PITCH, f"{value:.1f}\n")
+        self.show()
+
+
 class Room:
     def __init__(self, say=say, buzz=None, write=write, tell=notice):
         self.say, self.write, self.tell = say, write, tell
@@ -336,6 +360,14 @@ def ahead():
         return 0
 
 
+def pitch():
+    try:
+        with open(PITCH) as f:
+            return max(-15.0, min(15.0, float(f.read())))
+    except (OSError, ValueError):
+        return 0.0
+
+
 def shown():
     try:
         with open(PICTURES, "rb") as f:
@@ -374,7 +406,7 @@ def aimed(said, path=AIM, what="pictures"):
 
 
 def main():
-    room, tuner, checked, active, was = Room(), Tuner(notice), 0.0, False, False
+    room, tuner, leveler, checked, active, was = Room(), Tuner(notice), Leveler(notice), 0.0, False, False
     opened, since, greeted, told, aim, lag = False, 0.0, 0.0, 0.0, "", ""
     while True:
         now = time.monotonic()
@@ -392,7 +424,7 @@ def main():
                 switch(False)
                 notice("The cameras gave no picture", 5)
         look = Look(shared(POSE, 512), shared(BUTTONS, 264), now)
-        if greeted and now > greeted and look.head and not room.step and not tuner.on:
+        if greeted and now > greeted and look.head and not room.step and not tuner.on and not leveler.on:
             greeted = 0.0
             notice("Press BOTH thumbsticks in to see your room\nPress them again to go back.\nHold them for 3 seconds to draw the boundary.", 12)
         wish = room.toggle(look, now)
@@ -404,6 +436,15 @@ def main():
             os.unlink(TUNE)
             tuner.value = ahead()
             tuner.begin(now)
+        if os.path.exists(LEVEL):
+            os.unlink(LEVEL)
+            tuner.on = False
+            leveler.value = pitch()
+            leveler.begin(now)
+        if leveler.on:
+            leveler.step(look, now)
+            if not leveler.on:
+                say(f"view leveled: {leveler.value:+.1f} degrees")
         if tuner.on:
             tuner.step(look, now)
             if not tuner.on:
@@ -429,6 +470,6 @@ def main():
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
-        {"eyes": switch, "draw": lambda: write(DRAW, ""), "tune": lambda: write(TUNE, ""), "aim": late}[sys.argv[1]]()
+        {"eyes": switch, "draw": lambda: write(DRAW, ""), "tune": lambda: write(TUNE, ""), "aim": late, "level": lambda: write(LEVEL, "")}[sys.argv[1]]()
     else:
         main()

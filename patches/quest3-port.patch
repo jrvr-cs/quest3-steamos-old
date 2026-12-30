@@ -1114,7 +1114,7 @@ index c408488..5c109c6 100644
      printf '[Service]\nInaccessiblePaths=-%s\n' "$QB" > $NR/etc/systemd/system/upower.service.d/q2-onebattery.conf
    fi
 diff --git a/image/src/island/metapose.c b/image/src/island/metapose.c
-index 4e18dfb..7a36fb6 100644
+index 4e18dfb..66181be 100644
 --- a/image/src/island/metapose.c
 +++ b/image/src/island/metapose.c
 @@ -338,9 +338,10 @@ static void ctl_update_v5(int mem, int pid, double tn, const double off[3])
@@ -1157,7 +1157,7 @@ index 4e18dfb..7a36fb6 100644
  				if (tn - eo_t > 5) {
  					eo_t = tn;
  					int fd = openat("/var/lib/q2/meta_eye_offset", 0, 0);
-@@ -597,6 +602,13 @@ __attribute__((used)) int q2main(int argc, char **argv)
+@@ -597,11 +602,35 @@ __attribute__((used)) int q2main(int argc, char **argv)
  			{
  				double q[4] = { nw, nx, ny, nz }, p[3] = { px + off[0], py + off[1], pz + off[2] }, v[3] = { vx, vy, vz }, a[3] = { aax, aay, aaz }, l[3] = { lax, lay, laz };
  				if (frames % 16 == 0 && sc(35, -100, (long)"/run/q2metarecenter", 0, 0, 0, 0) == 0) { recenter(q, p); L("recentered\n"); flushlog(1); }
@@ -1171,7 +1171,29 @@ index 4e18dfb..7a36fb6 100644
  				yturnq(q); yturn(p); yturn(v); yturn(a); yturn(l);
  				nw = q[0]; nx = q[1]; ny = q[2]; nz = q[3]; vx = v[0]; vz = v[2]; aax = a[0]; aaz = a[2]; lax = l[0]; laz = l[2];
  				px = p[0] + yt[0] - off[0]; py = p[1] + yt[1] - off[1]; pz = p[2] + yt[2] - off[2];
-@@ -619,6 +631,11 @@ __attribute__((used)) int q2main(int argc, char **argv)
+ 				for (int h = 0; h < 2; h++) if (CO[h].ok) { yturnq(CO[h].q); yturn(CO[h].p); yturn(CO[h].v); yturn(CO[h].w); for (int i = 0; i < 3; i++) CO[h].p[i] += yt[i]; }
+ 			}
++#endif
++#ifdef Q3S
++			// Quest 3: how far the lenses look down (+) or up from the tracker's "straight ahead", degrees; the wearer sets it (/opt/q3s/room, "Level the view").
++			// The head's own axes are turned, so everything that uses the direction (SteamVR, the late aiming) sees it; +240: what was applied
++			static double vp, vp_t = -100, vpc = 1, vps = 0;
++			if (tn - vp_t > 0.25) {
++				vp_t = tn; double n = 0; int fd = openat("/var/lib/q2/view_pitch", 0, 0);
++				if (fd >= 0) { char b[32]; long l = rd(fd, b, sizeof b - 1); cls(fd); if (l > 0) { b[l] = 0; const char *p = b; n = pnum(&p); } }
++				if (!(n >= -20 && n <= 20)) n = 0;
++				if (n != vp) { vp = n; double h = -n * 0.00872664626, h2 = h * h; vps = h * (1 - h2 / 6 * (1 - h2 / 20)); vpc = 1 - h2 / 2 * (1 - h2 / 12); L("view turned down by "); Ln(n, 1); L(" degrees\n"); flushlog(1); }
++			}
++			if (vps != 0) {   // q' = q * Rx, and the turn rate in the new axes
++				double a0 = nw * vpc - nx * vps, a1 = nw * vps + nx * vpc, a2 = ny * vpc + nz * vps, a3 = nz * vpc - ny * vps;
++				nw = a0; nx = a1; ny = a2; nz = a3;
++				double c2 = vpc * vpc - vps * vps, s2 = 2 * vpc * vps, y1 = ly * c2 + lz * s2, z1 = lz * c2 - ly * s2; ly = y1; lz = z1;
++			}
++			*(volatile double *)(shm + 240) = vp;
+ #endif
+ 			u32 s = *seq; *seq = s | 1; __atomic_thread_fence(__ATOMIC_RELEASE);
+ 			D[0] = nw; D[1] = nx; D[2] = ny; D[3] = nz; D[4] = tn; D[5] = lx; D[6] = ly; D[7] = lz;
+@@ -619,6 +648,11 @@ __attribute__((used)) int q2main(int argc, char **argv)
  				for (int i = 0; i < 3; i++) { cd[5 + i] = CO[h].p[i]; cd[8 + i] = CO[h].v[i]; cd[11 + i] = CO[h].w[i]; }
  				*(volatile u32 *)(b + 4) = *(volatile u32 *)(b + 4) + 1; *(volatile u32 *)b = 0x4c54434d;   /* 'MCTL' */
  			}
@@ -2257,7 +2279,7 @@ index 448c6bf..52fee99 100644
    for s in 30 60; do [ $((SECONDS-T0)) -lt $s ] || [ -d $O/${s}s ] || snapshot ${s}s; done
  done
 diff --git a/quest3s/remote.py b/quest3s/remote.py
-index 1d9226d..221ec7d 100644
+index 1d9226d..03899f5 100644
 --- a/quest3s/remote.py
 +++ b/quest3s/remote.py
 @@ -3,6 +3,7 @@
@@ -2276,7 +2298,7 @@ index 1d9226d..221ec7d 100644
  import sys
  import threading
  import time
-@@ -127,17 +129,91 @@ def pictures(link, x, desktop, wanted, state):
+@@ -127,17 +129,92 @@ def pictures(link, x, desktop, wanted, state):
          x.XCloseDisplay(changes.display)
  
  
@@ -2285,6 +2307,7 @@ index 1d9226d..221ec7d 100644
 +           'look': ['systemd-run', '--collect', '--unit', 'q3s-trackingtest', '/opt/q3s/tracking', 'look'],
 +           'eyes': ['/opt/q3s/room', 'eyes'], 'draw': ['/opt/q3s/room', 'draw'], 'tune': ['/opt/q3s/room', 'tune'],
 +           'aim': ['systemd-run', '--collect', '--unit', 'q3s-aim', '/opt/q3s/room', 'aim'],
++           'level': ['/opt/q3s/room', 'level'],
 +           'check': ['systemd-run', '--collect', '--unit', 'q3s-trackingtest', '/opt/q3s/tracking', 'check']}
 +
 +
@@ -2368,7 +2391,7 @@ index 1d9226d..221ec7d 100644
              elif what == 'm':
                  xt.XTestFakeMotionEvent(display, -1, int(n[0]), int(n[1]), 0)
                  state['stale'] = True
-@@ -154,6 +230,7 @@ def serve(link, x, xt, display):
+@@ -154,6 +231,7 @@ def serve(link, x, xt, display):
      finally:
          state['gone'] = True
          wanted.release()
