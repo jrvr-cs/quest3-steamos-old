@@ -293,7 +293,7 @@ index 063220d..3ec3c2d 100644
  		hmd = new Q2Hmd();
  		bool ok = g_host->TrackedDeviceAdded("Q2HMD-0001", TrackedDeviceClass_HMD, hmd);
 diff --git a/image/src/init/init b/image/src/init/init
-index c408488..5c109c6 100644
+index c408488..9d8e0b9 100644
 --- a/image/src/init/init
 +++ b/image/src/init/init
 @@ -1433,7 +1433,7 @@ fi
@@ -1113,6 +1113,28 @@ index c408488..5c109c6 100644
      mkdir -p $NR/etc/systemd/system/upower.service.d
      printf '[Service]\nInaccessiblePaths=-%s\n' "$QB" > $NR/etc/systemd/system/upower.service.d/q2-onebattery.conf
    fi
+@@ -10348,7 +10598,10 @@ def act(a):
+     elif a == 'tap':
+         if 'menu' in ui(): menu('close'); return
+         log('power button tap')
+-        if not (os.path.exists(NOSLEEP) or os.path.exists('/var/lib/q2/tapmenu')): bg(go_to_sleep)
++        # Quest 3: the button is easily touched while putting it on, so a tap sleeps only if /var/lib/q2/tapsleep exists
++        quest3 = os.path.exists('/opt/q3s/quest3') and not os.path.exists('/var/lib/q2/tapsleep')
++        if not (quest3 or os.path.exists(NOSLEEP) or os.path.exists('/var/lib/q2/tapmenu')): bg(go_to_sleep)
++        elif quest3 and not vr_up() and rd('/tmp/q2vr/state', '') == 'starting': log('SteamVR is starting: nothing done')
+         elif vr_up(): menu('dash')
+         else: bg(steam_url, 'steam://longpowerpress')
+     elif a == 'dash': log('both volume buttons: SteamVR menu'); bg(steamvr_menu)
+@@ -11470,6 +11723,9 @@ class SleepSession:
+             os.close(fd)
+ 
+     def crtc_off(self, fd, crtc):
++        if os.path.exists(self.p('/opt/q3s/quest3')):   # one display per eye: switched off and on, the left one stayed black
++            self.log('the panels keep their power (Quest 3)', to_kmsg=True)
++            return
+         active = drm_props(fd, crtc, 0xcccccccc, {}).get('ACTIVE')
+         if active and active[1]:
+             self.undo['crtc'] = [crtc, active[0]]
 diff --git a/image/src/island/metapose.c b/image/src/island/metapose.c
 index 4e18dfb..66181be 100644
 --- a/image/src/island/metapose.c
@@ -1710,6 +1732,36 @@ index 0c30d00..59da288 100644
 +	}
  	dst.px[(g.y * p.dim.z + g.x) >> 2] = uvec4(shade(g), shade(g + ivec2(1, 0)), shade(g + ivec2(2, 0)), shade(g + ivec2(3, 0)));
  }
+diff --git a/image/src/prof/q2buttons b/image/src/prof/q2buttons
+index 453ccd3..cc8cbfa 100644
+--- a/image/src/prof/q2buttons
++++ b/image/src/prof/q2buttons
+@@ -234,7 +234,10 @@ def act(a):
+     elif a == 'tap':
+         if 'menu' in ui(): menu('close'); return
+         log('power button tap')
+-        if not (os.path.exists(NOSLEEP) or os.path.exists('/var/lib/q2/tapmenu')): bg(go_to_sleep)
++        # Quest 3: the button is easily touched while putting it on, so a tap sleeps only if /var/lib/q2/tapsleep exists
++        quest3 = os.path.exists('/opt/q3s/quest3') and not os.path.exists('/var/lib/q2/tapsleep')
++        if not (quest3 or os.path.exists(NOSLEEP) or os.path.exists('/var/lib/q2/tapmenu')): bg(go_to_sleep)
++        elif quest3 and not vr_up() and rd('/tmp/q2vr/state', '') == 'starting': log('SteamVR is starting: nothing done')
+         elif vr_up(): menu('dash')
+         else: bg(steam_url, 'steam://longpowerpress')
+     elif a == 'dash': log('both volume buttons: SteamVR menu'); bg(steamvr_menu)
+diff --git a/image/src/prof/q2sleep b/image/src/prof/q2sleep
+index 49453c7..8646084 100644
+--- a/image/src/prof/q2sleep
++++ b/image/src/prof/q2sleep
+@@ -660,6 +660,9 @@ class SleepSession:
+             os.close(fd)
+ 
+     def crtc_off(self, fd, crtc):
++        if os.path.exists(self.p('/opt/q3s/quest3')):   # one display per eye: switched off and on, the left one stayed black
++            self.log('the panels keep their power (Quest 3)', to_kmsg=True)
++            return
+         active = drm_props(fd, crtc, 0xcccccccc, {}).get('ACTIVE')
+         if active and active[1]:
+             self.undo['crtc'] = [crtc, active[0]]
 diff --git a/qscreen/qscreen.c b/qscreen/qscreen.c
 index f81fce2..da0d6d9 100644
 --- a/qscreen/qscreen.c

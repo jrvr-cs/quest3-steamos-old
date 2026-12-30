@@ -90,6 +90,10 @@ SteamVR has to guess where your head will be when a picture lights up, and that 
 
 **Check the picture** in the PC window runs for a minute and a half while SteamVR and position tracking run. There is nothing to do but keep the headset on. It shows coloured dots, saves the finished pictures as they go to the panels together with the head's position, and measures what slows the room view down. The report goes to `logs` on the PC. The room itself is never in it, but whatever SteamVR shows is.
 
+### Power button
+
+A short press opens or closes the SteamVR menu and does nothing while SteamVR is starting. It does not put the headset to sleep: the button is easily touched while putting the headset on, and sleep used to switch the displays off and on, after which the left one stayed black. Hold it for 2 seconds for the power menu, for 8 seconds to force the headset off. Sleep from Steam's menu still works and keeps the displays powered but dark. `/var/lib/q3s/tapsleep` makes a short press sleep again.
+
 ### After a sudden restart
 
 Let the headset start Quest OS and run `5-boot-steamos.bat` again without restarting it in between. Before it goes to the bootloader, the program copies the reason for the last restart, and the last kernel messages if the headset kept them, to `logs` (`last-restart`).

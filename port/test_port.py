@@ -332,7 +332,7 @@ def test_display_service():
 
 def installed(name):
     text = steamos_files()["init.q3s"][0].decode("utf-8", "replace")
-    found = re.search(r"/usr/bin/" + name + r" <<'(\w+)'\n", text)
+    found = re.search(r"/usr/bin/" + name + r"\"? <<'(\w+)'\n", text)
     return text[found.end():text.index("\n" + found[1] + "\n", found.end()) + 1]
 
 
@@ -1118,6 +1118,48 @@ def test_last_words():
         finally:
             boot.run, boot.new_log = keep
     assert asked[0][:4] == ["adb", "-s", "S", "shell"] and not re.search(r"\b(rm|dd|mv|reboot|mount)\b|>\s*/", asked[0][4])
+
+
+def test_power_button():
+    space = {"__name__": "buttons"}
+    exec(compile(installed("q3sbuttons").split("\nif __name__")[0], "buttons", "exec"), space)
+    done = []
+    exists, reads = set(), {}
+    real = os.path.exists
+    space.update(menu=lambda verb: done.append(verb), bg=lambda f, *a: done.append((f.__name__, *a)), log=lambda text: None,
+                 ui=lambda: [], vr_up=lambda: reads.get("vr", False), rd=lambda path, default="": reads.get(path, default))
+    try:
+        os.path.exists = lambda path: path in exists
+        press = lambda: (done.clear(), space["act"]("tap"), list(done))[2]
+        assert press() == [("go_to_sleep",)]
+        exists.add("/opt/q3s/quest3")
+        assert press() == [("steam_url", "steam://longpowerpress")]
+        reads["/tmp/q3svr/state"] = "starting"
+        assert press() == []
+        reads["vr"] = True
+        assert press() == ["dash"]
+        exists.add("/var/lib/q3s/tapsleep")
+        assert press() == [("go_to_sleep",)]
+    finally:
+        os.path.exists = real
+
+
+def test_sleep_keeps_panels():
+    text = installed("q3ssleep")
+    part = text[text.index("    def crtc_off("):text.index("    def crtc_used(")]
+    space = {"os": os, "drm_props": lambda *a: {"ACTIVE": (7, 1)}, "drm_atomic": lambda fd, what, modeset=False: changed.append(what)}
+    exec("class Sleep:\n" + part, space)
+    with tempfile.TemporaryDirectory() as room:
+        for quest3 in (False, True):
+            changed = []
+            space["drm_atomic"] = lambda fd, what, modeset=False: changed.append(what)
+            s = space["Sleep"]()
+            s.undo, s.p, s.log, s.save_undo = {"crtc": None}, lambda path: room + path, lambda *a, **k: None, lambda: None
+            if quest3:
+                Path(room, "opt/q3s").mkdir(parents=True)
+                Path(room, "opt/q3s/quest3").touch()
+            s.crtc_off(3, 155)
+            assert (changed, s.undo["crtc"]) == (([], None) if quest3 else ([[[155, [[7, 0]]]]], [155, 7]))
 
 
 def test_direct_start():
