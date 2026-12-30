@@ -1245,7 +1245,7 @@ index 3b804a2..53df18e 100644
  #define S(n) void n(void){}
  S(memfd_create) S(ftruncate) S(dup) S(dup3) S(readlink) S(strstr)
 diff --git a/image/src/layer/q2vrdisplay.c b/image/src/layer/q2vrdisplay.c
-index cfe83a1..f186c9e 100644
+index cfe83a1..ffc4cb9 100644
 --- a/image/src/layer/q2vrdisplay.c
 +++ b/image/src/layer/q2vrdisplay.c
 @@ -30,7 +30,7 @@ extern int strcmp(const char *, const char *); extern size_t strlen(const char *
@@ -1265,7 +1265,15 @@ index cfe83a1..f186c9e 100644
  // The panel's real refresh (q2blit -V publishes it in the frame header: [8..9] last refresh start ns, [10] period ns).
  // Our vblank ticks land on real refresh starts, every Nth one for DHZ = panel rate / N (90 Hz panel: 45 Hz -> N = 2),
  // so each frame stays on the panel for exactly N refreshes.  Without that info: a free-running DHZ timer.
-@@ -371,6 +372,7 @@ struct swapchain {
+@@ -340,6 +341,7 @@ static uint8_t *shm_map(void)
+ // ---- swapchains ----
+ #define MAXIMG 4
+ struct swapchain {
++	VkCommandPool shotpool;
+ 	uint64_t magic; struct dev *d; VkExtent2D ext; VkFormat fmt; uint32_t n;
+ 	VkImage img[MAXIMG]; VkDeviceMemory mem[MAXIMG];
+ 	VkBuffer buf[MAXIMG]; VkDeviceMemory bmem[MAXIMG]; void *map[MAXIMG]; int coherent[MAXIMG];
+@@ -371,6 +373,7 @@ struct swapchain {
  	int kqstreak; volatile uint64_t ktrims; // desk-371: frames in a row that queued behind an unfinished flip; drops
  	int held; int qr[MAXIMG * 2];          // desk-369: image of the newest finished frame (-1 none); queue entry is a re-warp
  	volatile uint64_t rewarps, rwskip; qthread twthr;
@@ -1273,7 +1281,7 @@ index cfe83a1..f186c9e 100644
  	// desk-374 direct: the swapchain images ARE the scanout buffers (linear images on the same dma-bufs) - no copy
  	int direct, kfd2[4], kpitch, keshift; long long ksize; VkCommandBuffer dcmd[4];
  };
-@@ -412,6 +414,35 @@ static int trim_queue(struct swapchain *c, int kk, uint64_t pid)
+@@ -412,6 +415,61 @@ static int trim_queue(struct swapchain *c, int kk, uint64_t pid)
  	pthread_mutex_unlock(&c->lock);
  	return drop;
  }
@@ -1281,14 +1289,41 @@ index cfe83a1..f186c9e 100644
 +// of every second row, behind 256 bytes: magic, width, height, step, warp on, f64 light time, qw qx qy qz and place it was drawn for, f32 rot[9]
 +static void shot(struct swapchain *c, int i, int kk)
 +{
-+	static uint64_t looked; uint64_t t = now_ns();
-+	if (t - looked < 20000000ull || c->kfd2[kk] < 0) return;
++	struct dev *d = c->d; static uint64_t looked; uint64_t t = now_ns();
++	if (t - looked < 20000000ull) return;
 +	looked = t;
 +	int f = open("/dev/shm/q3shot.ask", 0); if (f < 0) return;
 +	char b[8] = { 0 }, p[40]; long l = read(f, b, 7); close(f); unlink("/dev/shm/q3shot.ask");
-+	int n = 0; for (long k = 0; k < l && b[k] >= '0' && b[k] <= '9'; k++) n = n * 10 + (b[k] - '0');
++	static int before = -1; int n = 0; for (long k = 0; k < l && b[k] >= '0' && b[k] <= '9'; k++) n = n * 10 + (b[k] - '0');
++	if (l < 1 || n == before) return;   // still being written, or taken already (the file is root's: it stays until the check removes it)
++	before = n;
 +	uint32_t W = c->ext.width / 2, H = c->ext.height / 2; size_t size = 256 + (size_t)W * H * 4;
-+	const uint8_t *s = mmap(0, (size_t)c->ksize, 1, 1, c->kfd2[kk], 0); if (s == (void *)-1) { qlog("shot: the buffer cannot be read"); return; }
++	// The GPU copies it into the image's CPU-side buffer, which nothing else uses on this path (the scanout buffer cannot be read from here)
++	const uint8_t *s = c->map[i]; const char *why = "no CPU-side buffer"; VkResult r = VK_ERROR_INITIALIZATION_FAILED; const uint32_t line = c->ext.width * 4;
++	VkCommandBuffer cb = 0; VkFence fe = 0;
++	if (s) {
++		static VkBufferCopy rg[2304]; uint32_t rows = c->ext.height < 2304 ? c->ext.height : 2304;
++		for (uint32_t y = 0; y < rows; y++) { rg[y].srcOffset = (VkDeviceSize)y * (VkDeviceSize)c->kpitch; rg[y].dstOffset = (VkDeviceSize)y * line; rg[y].size = line; }
++		VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, 0, c->shotpool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
++		VkCommandPoolCreateInfo pi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, 0, 0, 0 };
++		VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, 0, 0 };
++		why = "command pool"; r = c->shotpool ? 0 : d->CreateCommandPool(d->dev, &pi, 0, &c->shotpool); ai.commandPool = c->shotpool;
++		if (!r) { why = "command buffer"; r = d->AllocateCommandBuffers(d->dev, &ai, &cb); if (!r && d->setLoaderData) d->setLoaderData(d->dev, cb); }
++		if (!r) { why = "fence"; r = d->CreateFence(d->dev, &fi, 0, &fe); }
++		if (!r) {
++			VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, 0, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, 0 };
++			d->BeginCommandBuffer(cb, &bi); d->CmdCopyBuffer(cb, c->kbuf[kk], c->buf[i], rows, rg); why = "recording"; r = d->EndCommandBuffer(cb);
++		}
++		if (!r) {
++			VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, 0, 0, 0, 0, 1, &cb, 0, 0 };
++			why = "submit"; struct qlk_e *L = qlk(d->queue, "shot"); r = d->QueueSubmit(d->queue, 1, &si, fe); qulk(L);
++			if (!r) { why = "wait"; r = d->WaitForFences(d->dev, 1, &fe, VK_TRUE, 1000000000ull); }
++		}
++		if (!r && !c->coherent[i]) { VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, 0, c->bmem[i], 0, VK_WHOLE_SIZE }; d->InvalidateMappedMemoryRanges(d->dev, 1, &mr); }
++	}
++	if (fe) d->DestroyFence(d->dev, fe, 0);
++	if (cb) d->FreeCommandBuffers(d->dev, c->shotpool, 1, &cb);
++	if (r) { int w = open("/dev/shm/q3shot.why", Q_O_WRONLY | Q_O_CREAT | Q_O_TRUNC | Q_O_CLOEXEC, 0644); if (w >= 0) { char m[80]; int k = snprintf(m, sizeof m, "%s, %d\n", why, (int)r); write(w, m, (size_t)k); close(w); } return; }
 +	snprintf(p, sizeof p, "/dev/shm/q3shot.%d.part", n);
 +	int fd = open(p, Q_O_RDWR | Q_O_CREAT | Q_O_CLOEXEC, 0644); uint8_t *o = (void *)-1;
 +	if (fd >= 0) { ftruncate(fd, (long)size); o = mmap(0, size, 3, 1, fd, 0); close(fd); }
@@ -1300,16 +1335,15 @@ index cfe83a1..f186c9e 100644
 +		if (g_twm && tw_slot(T, q)) { for (int k = 0; k < 4; k++) d[1 + k] = q[k]; for (int k = 0; k < 3; k++) d[5 + k] = ((const volatile float *)(g_twm + 64 + 64 * (T % 32) + 48))[k]; }
 +		if (u) for (int a = 0; a < 3; a++) for (int e = 0; e < 3; e++) ((float *)(o + 96))[a * 3 + e] = u[a * 4 + e];
 +		static uint32_t row[4128];
-+		for (uint32_t y = 0; y < H; y++) { memcpy(row, s + (size_t)y * 2 * (size_t)c->kpitch, (size_t)c->ext.width * 4); uint32_t *w = (uint32_t *)(o + 256) + (size_t)y * W; for (uint32_t x = 0; x < W; x++) w[x] = row[2 * x]; }
++		for (uint32_t y = 0; y < H; y++) { memcpy(row, s + (size_t)y * 2 * line, line); uint32_t *w = (uint32_t *)(o + 256) + (size_t)y * W; for (uint32_t x = 0; x < W; x++) w[x] = row[2 * x]; }
 +		munmap(o, size);
 +		char r[40]; snprintf(r, sizeof r, "/dev/shm/q3shot.%d", n); rename(p, r);
 +	}
-+	munmap((void *)s, (size_t)c->ksize);
 +}
  static void *worker_thread(void *arg)
  {
  	struct swapchain *c = arg; struct dev *d = c->d;
-@@ -423,7 +454,12 @@ static void *worker_thread(void *arg)
+@@ -423,7 +481,12 @@ static void *worker_thread(void *arg)
  		int i = c->q[c->qh % (MAXIMG * 2)]; uint64_t pid = c->qid[c->qh % (MAXIMG * 2)]; int kk = c->qk[c->qh % (MAXIMG * 2)];
  		int rw = c->qr[c->qh % (MAXIMG * 2)]; c->qh++;
  		pthread_mutex_unlock(&c->lock);
@@ -1323,7 +1357,7 @@ index cfe83a1..f186c9e 100644
  		if (fr) {   // desk-177 (review): never hand an unfinished copy to the display - wait once more, else drop the frame
  			qlog("frame copy fence wait failed (%d)%s", (int)fr, kk >= 0 ? " - waiting again before the flip" : "");
  			if (kk >= 0 && d->WaitForFences(d->dev, 1, &c->fence[i], VK_TRUE, 2000000000ull) != VK_SUCCESS) {
-@@ -637,6 +673,7 @@ static void *kms_reader(void *arg)
+@@ -637,6 +700,7 @@ static void *kms_reader(void *arg)
  					while (*q >= '0' && *q <= '9') ft = ft * 10 + (uint64_t)(*q++ - '0');
  					uint64_t nw = now_ns(); if (!ft || ft > nw || nw - ft > 100000000ull) ft = nw;   // sanity: must be a recent MONOTONIC time
  					if (c->ktns[k] && ft > c->ktns[k]) { uint64_t b = (ft - c->ktns[k]) / 1000000ull; c->t2p_hist[b > 47 ? 47 : b]++; }
@@ -1331,7 +1365,7 @@ index cfe83a1..f186c9e 100644
  					g_flip_ns = ft; __atomic_add_fetch(&g_flip_seq, 1, __ATOMIC_RELEASE);
  				} else { c->kstate[k] = 0; c->kskips++; }
  				if (c->kpid[k] > c->done_id) c->done_id = c->kpid[k];   // present-wait: done when it reached (or was replaced on) the panel
-@@ -668,7 +705,10 @@ static int fmt_is_srgb(VkFormat f) { return f == VK_FORMAT_B8G8R8A8_SRGB || f ==
+@@ -668,7 +732,10 @@ static int fmt_is_srgb(VkFormat f) { return f == VK_FORMAT_B8G8R8A8_SRGB || f ==
  #define TW_RSQ 2.25f   // r^2 range of table 0 (the panel corners are near 1.4); table 1 covers r in [0, 1.5]
  static float tw_cr10(float rsq)
  {
@@ -1343,7 +1377,7 @@ index cfe83a1..f186c9e 100644
  	float f = 10.0f * rsq; int k = (int)f; if (k < 0) k = 0; if (k > 10) k = 10; float t = f - (float)k, p0, m0, p1, m1;
  	if (k == 0) { p0 = 1.0f; m0 = LA[1] - LA[0]; p1 = LA[1]; m1 = 0.5f * (LA[2] - LA[0]); }
  	else if (k < 9) { p0 = LA[k]; m0 = 0.5f * (LA[k + 1] - LA[k - 1]); p1 = LA[k + 1]; m1 = 0.5f * (LA[k + 2] - LA[k]); }
-@@ -701,6 +741,12 @@ static void tw_write(struct swapchain *c, int k, const float rot[2][3][3], uint3
+@@ -701,6 +768,12 @@ static void tw_write(struct swapchain *c, int k, const float rot[2][3][3], uint3
  	p.flags[0] = envi("Q2VR_EYESWAP", 0) != 0; p.flags[1] = fmt_is_srgb(c->fmt);
  	p.flags[2] = tw_mode() == 1 && !envi("Q2VR_OLDLENS", 0);
  	p.canvas[0] = 1832.0f; p.canvas[1] = 1920.0f; p.canvas[2] = TW_RSQ; p.canvas[3] = tw_tmax();
@@ -1356,7 +1390,7 @@ index cfe83a1..f186c9e 100644
  	memcpy(c->tumap[k], &p, sizeof p);
  }
  // ---- desk-368 timewarp step 2: the pose the frame was rendered with, and the newest one ----
-@@ -710,7 +756,7 @@ static void tw_write(struct swapchain *c, int k, const float rot[2][3][3], uint3
+@@ -710,7 +783,7 @@ static void tw_write(struct swapchain *c, int k, const float rot[2][3][3], uint3
  // the whole tick (predicted to the tick + Q2VR_PHOTON_MS, zero angular velocity, so SteamVR renders exactly it):
  // u64 seq (odd while written), u64 tick, f64 qw qx qy qz.  The newest pose: /dev/shm/q2pose (q2headtrack / q2metapose):
  // u32 seq, +8 f64 qw qx qy qz, t (s, CLOCK_MONOTONIC), wx wy wz (rad/s, head frame).
@@ -1365,7 +1399,7 @@ index cfe83a1..f186c9e 100644
  static int tw_newest_read(double o[8]);
  static void tw_tick(uint64_t tick, uint64_t tns)
  {
-@@ -820,12 +866,75 @@ static void tw_eye_flash(int64_t ofs[2])
+@@ -820,12 +893,75 @@ static void tw_eye_flash(int64_t ofs[2])
  	double ru = vt + 1 + 20 - on, r = ru < target ? ru : target, l = ru + 1832.0 < target ? ru + 1832.0 : target;
  	double mean = 0.5 * (r + l);
  	ofs[0] = (int64_t)((r - mean) * line); ofs[1] = (int64_t)((l - mean) * line);
@@ -1446,7 +1480,7 @@ index cfe83a1..f186c9e 100644
  {
  	static int on = -1, tofs, gpu_ns, scan_ns; static uint64_t n, miss, nopose; static double asum, amax; static uint64_t tlog;
  	static double nsum[3]; static uint64_t nn[3];   // the same for the ticks before / after (which tick matches the render)
-@@ -843,6 +952,7 @@ static void tw_pose_l(struct swapchain *c, uint32_t i, int kk)
+@@ -843,6 +979,7 @@ static void tw_pose_l(struct swapchain *c, uint32_t i, int kk)
  		// after the tick; a frame that keeps its timing flips at tick + vblead + 1 refresh), so an on-time frame with a
  		// steady head turn gets no correction and only what changed since the render is re-aimed (fixed 5 ms was 4 ms more)
  		{ long sd = (long)envi("Q2VR_PHOTON_MS", 20) * 1000000L - (long)g_vblead - (long)g_panel_P; if (sd < 0) sd = 0;
@@ -1454,7 +1488,7 @@ index cfe83a1..f186c9e 100644
  		  scan_ns = envi("Q2VR_TWSCAN_US", (int)(sd / 1000)) * 1000; }
  		qlog("timewarp: head-pose correction %s (render pose of the acquire tick %+d; photons = flip after present + %d us + %d us)",
  		     on ? "ON" : "off (Q2VR_TWPOSE=0)", tofs, gpu_ns / 1000, scan_ns / 1000);
-@@ -852,15 +962,22 @@ static void tw_pose_l(struct swapchain *c, uint32_t i, int kk)
+@@ -852,15 +989,22 @@ static void tw_pose_l(struct swapchain *c, uint32_t i, int kk)
  	uint64_t T = c->acq_tick[i] + (uint64_t)(int64_t)tofs;
  	float rot[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } }, rot2[3][3];
  	int64_t eofs[2]; tw_eye_flash(eofs);
@@ -1482,7 +1516,7 @@ index cfe83a1..f186c9e 100644
  		tw_predict(o, tph + (double)eofs[0] * 1e-9, qn);   // the first-scanned half's flash
  		qi[0] = qo[0]; qi[1] = -qo[1]; qi[2] = -qo[2]; qi[3] = -qo[3];
  		if (eofs[0] != eofs[1]) {   // desk-385: the other half lights at another time - its own correction
-@@ -881,25 +998,36 @@ static void tw_pose_l(struct swapchain *c, uint32_t i, int kk)
+@@ -881,25 +1025,36 @@ static void tw_pose_l(struct swapchain *c, uint32_t i, int kk)
  		rot[1][0] = (float)(2 * (x * y + w * z)); rot[1][1] = (float)(1 - 2 * (x * x + z * z)); rot[1][2] = (float)(2 * (y * z - w * x));
  		rot[2][0] = (float)(2 * (x * z - w * y)); rot[2][1] = (float)(2 * (y * z + w * x)); rot[2][2] = (float)(1 - 2 * (x * x + y * y));
  		double ang = 2 * tw_sqrt(x * x + y * y + z * z) * 57.29578;   // degrees (small angles)
@@ -1522,7 +1556,7 @@ index cfe83a1..f186c9e 100644
  		static uint64_t rw0, sk0; uint64_t rw = c->rewarps, sk = c->rwskip;
  		qlog("timewarp: %llu frames (%llu late re-warps of a missed frame, %llu not done for lack of a spare buffer; %llu exact copies): correction avg %.3f deg, max %.2f deg; %llu without a render pose, %llu without a head pose",
  		     (unsigned long long)n, (unsigned long long)(rw - rw0), (unsigned long long)(sk - sk0), (unsigned long long)nsnap, ok ? asum / (double)ok : 0.0, amax,
-@@ -952,6 +1080,7 @@ static void *rewarp_thread(void *arg)
+@@ -952,6 +1107,7 @@ static void *rewarp_thread(void *arg)
  			if (kk >= 0) { c->kstate[kk] = 1; c->state[i] = 2; }
  		}
  		if (kk >= 0) {   // (still under c->lock: destroy_swapchain cannot tear things down under this submit)
@@ -1530,7 +1564,7 @@ index cfe83a1..f186c9e 100644
  			tw_pose(c, (uint32_t)i, kk);
  			VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, 0, 0, 0, 0, 1, &c->kcmd[i][kk], 0, 0 };
  			struct qlk_e *L = qlk(d->queue, "late warp"); VkResult r = d->QueueSubmit(d->queue, 1, &si, c->fence[i]); qulk(L);
-@@ -1060,7 +1189,8 @@ static void kms_setup(struct dev *d, struct swapchain *c)
+@@ -1060,7 +1216,8 @@ static void kms_setup(struct dev *d, struct swapchain *c)
  	if (!envi("Q2VR_ZEROCOPY", 1)) return;
  	if (!d->dmabuf || !d->GetMemoryFdPropertiesKHR) { qlog("zero-copy: no dma-buf import in the GPU driver - copy path"); return; }
  	const uint32_t SW = c->ext.width, SH = c->ext.height;   // desk-161: may be smaller than the panel (the display engine scales up)
@@ -1540,7 +1574,16 @@ index cfe83a1..f186c9e 100644
  	int s = socket(1 /*AF_UNIX*/, 1 /*SOCK_STREAM*/ | 02000000 /*CLOEXEC*/, 0);
  	if (s < 0) return;
  	struct { unsigned short fam; char path[108]; } sa; memset(&sa, 0, sizeof sa); sa.fam = 1;
-@@ -1122,6 +1252,7 @@ static void kms_setup(struct dev *d, struct swapchain *c)
+@@ -1091,7 +1248,7 @@ static void kms_setup(struct dev *d, struct swapchain *c)
+ 	for (int k = 0; k < nb; k++) {
+ 		VkExternalMemoryBufferCreateInfo eb = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, 0, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+ 		VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &eb, 0, (VkDeviceSize)pitch * SH,
+-			VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, 0 };
++			VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, 0 };
+ 		if ((r = d->CreateBuffer(d->dev, &bi, 0, &c->kbuf[k]))) break;
+ 		VkMemoryRequirements mr; d->GetBufferMemoryRequirements(d->dev, c->kbuf[k], &mr);
+ 		VkMemoryFdPropertiesKHR fp = { VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR, 0, 0 };
+@@ -1122,6 +1279,7 @@ static void kms_setup(struct dev *d, struct swapchain *c)
  	{ int ef = open("/var/lib/q2/eyeshift", 0); if (ef >= 0) { char eb2[16]; long en = read(ef, eb2, 15); close(ef);
  		if (en > 0) { eb2[en] = 0; int sg = 1, v = 0; char *q = eb2; while (*q == ' ') q++; if (*q == '-') { sg = -1; q++; } else if (*q == '+') q++;
  			while (*q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0'); eshift = sg * v; } } }
@@ -1548,7 +1591,7 @@ index cfe83a1..f186c9e 100644
  	if (eshift) qlog("zero-copy: eye shift %d px (from /var/lib/q2/eyeshift; changes apply when VR restarts)", eshift);
  	{ int e = (int)((long)eshift * (long)SH / 3664), lim = (int)SH / 8; if (e > lim) e = lim; if (e < -lim) e = -lim;
  	  c->keshift = e;
-@@ -1173,7 +1304,7 @@ static void kms_setup(struct dev *d, struct swapchain *c)
+@@ -1173,7 +1331,7 @@ static void kms_setup(struct dev *d, struct swapchain *c)
  	c->kn = nb;
  	pthread_create(&c->kreader, 0, kms_reader, c);
  	qlog("zero-copy: ON - %ux%u frames are copied on the GPU into %d display scanout buffers and page-flipped by q2kmsd (no CPU copy, no q2blit)%s",
@@ -1557,7 +1600,16 @@ index cfe83a1..f186c9e 100644
  }
  
  // desk-374: direct scanout.  The compositor draws straight into q2kmsd's scanout buffers: the swapchain images become
-@@ -1775,6 +1906,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL q_QueuePresentKHR(VkQueue q, const VkPrese
+@@ -1366,7 +1524,7 @@ static void destroy_swapchain(struct dev *d, struct swapchain *c)   // also for
+ 		if (c->img[i]) d->DestroyImage(d->dev, c->img[i], 0);
+ 		if (c->mem[i]) d->FreeMemory(d->dev, c->mem[i], 0);
+ 	}
+-	if (c->pool) d->DestroyCommandPool(d->dev, c->pool, 0);
++	if (c->shotpool) d->DestroyCommandPool(d->dev, c->shotpool, 0); if (c->pool) d->DestroyCommandPool(d->dev, c->pool, 0);
+ 	for (int k = 0; k < 4; k++) {
+ 		if (c->kbuf[k]) d->DestroyBuffer(d->dev, c->kbuf[k], 0);
+ 		if (c->kmem[k]) d->FreeMemory(d->dev, c->kmem[k], 0);
+@@ -1775,6 +1933,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL q_QueuePresentKHR(VkQueue q, const VkPrese
  				if (kk >= 0) c->kstate[kk] = 1; else c->knofree++;
  				pthread_mutex_unlock(&c->lock);
  			}

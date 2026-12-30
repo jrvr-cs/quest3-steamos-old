@@ -999,7 +999,7 @@ def test_picture_check():
     ahead = q3view.turned((math.cos(a / 2), 0, math.sin(a / 2), 0), (0, 0, -1.5))
     assert all(abs(m[4 * i + 3] - (1, 2, 3)[i] - ahead[i]) < 1e-9 for i in range(3)) and abs(m[0] - math.cos(a)) < 1e-9 and abs(m[2] - math.sin(a)) < 1e-9
     with tempfile.TemporaryDirectory() as room:
-        for name in ("POSE", "WARP", "ASK", "PATTERN", "STILL", "EYES", "NOTICE", "OPTIONS"):
+        for name in ("POSE", "WARP", "ASK", "PATTERN", "STILL", "HIDDEN", "EYES", "NOTICE", "CLOCK", "WHY"):
             setattr(q3check, name, f"{room}/{name}")
         q3check.SHOT = f"{room}/shot%d"
         source = Path(PROJECT / "port/q3check").read_text()
@@ -1033,10 +1033,10 @@ def test_picture_check():
             going[0] = False
             thread.join()
         result = json.loads((folder / "check.json").read_text())
-        assert len(result["shots"]) == 22 and all(s and s["ok"] and s["q"] == [1, 0, 0, 0] and s["p"][1] == 1.5 and s["turn"][8] == 1 for s in result["shots"]), result["shots"][:2]
-        assert [p for _, p in seen].count("world") == 16 and len(result["speeds"]) == 9 and result["speeds"][0]["gpu"] == 8.5
-        assert len((folder / "head.txt").read_text().splitlines()) > 20 and (folder / "picture21.jpg").stat().st_size == 1
-        assert not any(os.path.exists(f"{room}/{n}") for n in ("ASK", "PATTERN", "STILL", "EYES")) and Path(room, "OPTIONS").read_text().strip() == "nobin,flushall"
+        assert len(result["shots"]) == 15 and all(s and s["ok"] and s["q"] == [1, 0, 0, 0] and s["p"][1] == 1.5 and s["turn"][8] == 1 for s in result["shots"]), result["shots"][:2]
+        assert [p for _, p in seen].count("world") == 12 and len(result["speeds"]) == 7 and result["speeds"][0]["gpu"] == 8.5
+        assert len((folder / "head.txt").read_text().splitlines()) > 20 and (folder / "picture14.jpg").stat().st_size == 1
+        assert not any(os.path.exists(f"{room}/{n}") for n in ("ASK", "PATTERN", "STILL", "HIDDEN", "EYES")) and Path(room, "CLOCK").read_text() == "640"
         assert "/run/q3s" in source
 
 

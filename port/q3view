@@ -14,7 +14,7 @@ ICD = "/opt/q2gpu/share/vulkan/icd.d/freedreno_icd.aarch64.json"
 MAGIC = 0x59453351
 HEAD = 4096
 KEY = b"quest3.room"
-NOTICE, PATTERN, STILL = "/run/q3s/notice", "/run/q3s/pattern", "/run/q3s/still"
+NOTICE, PATTERN, STILL, HIDDEN = "/run/q3s/notice", "/run/q3s/pattern", "/run/q3s/still", "/run/q3s/hidden"
 PLACED = "/dev/shm/q3pattern"
 BOARD, BOARD_WIDTH, BOARD_AWAY, APART, DOT = 1024, 2.0, 1.5, 0.75, 0.025
 PAPER = 1024, 384
@@ -306,7 +306,9 @@ def main():
             pattern.step(poses.at(now))
         poses.note()
         new = pictures.next()
-        if new and os.path.exists(STILL):
+        if new and os.path.exists(HIDDEN):
+            overlay.clear()
+        elif new and os.path.exists(STILL):
             time.sleep(0.004)
         elif new:
             w, h, at, when = new

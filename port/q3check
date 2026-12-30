@@ -1,4 +1,5 @@
 #!/usr/bin/python3 -u
+import glob
 import json
 import mmap
 import os
@@ -11,10 +12,8 @@ import q3look
 
 POSE, WARP, ASK, SHOT = "/dev/shm/q2pose", "/dev/shm/q2tw", "/dev/shm/q3shot.ask", "/dev/shm/q3shot.%d"
 RUN = "/run/q3s"
-PATTERN, STILL, EYES, NOTICE = f"{RUN}/pattern", f"{RUN}/still", f"{RUN}/eyes.on", f"{RUN}/notice"
-OPTIONS = "/dev/shm/q3gpu"
-USUAL = "nobin,flushall"
-CHOICES = (USUAL, "nobin", "flushall", "")
+PATTERN, STILL, HIDDEN, EYES, NOTICE = f"{RUN}/pattern", f"{RUN}/still", f"{RUN}/hidden", f"{RUN}/eyes.on", f"{RUN}/notice"
+CLOCK, WHY = "/sys/class/kgsl/kgsl-3d0/min_clock_mhz", "/dev/shm/q3shot.why"
 MAGIC = 0x51335348
 
 
@@ -25,7 +24,8 @@ def put(path, text):
         return
     with open(path, "w") as f:
         f.write(text)
-    os.chmod(path, 0o644)
+    if not path.startswith("/sys/"):
+        os.chmod(path, 0o644)
 
 
 def notice(text, seconds):
@@ -94,55 +94,103 @@ def speed(seconds):
     return {"gpu": round(sum(taken) / len(taken), 2), "pictures": round((last - first) / (time.monotonic() - began), 1), "light": round(light * 1000, 1)}
 
 
+def busses():
+    found = {}
+    for base in glob.glob("/sys/devices/system/cpu/bus_dcvs/*/") + glob.glob("/sys/class/devfreq/*/"):
+        values = {}
+        for name in ("available_frequencies", "cur_freq", "min_freq", "max_freq", "boost_freq", "governor"):
+            for path in glob.glob(base + name) + glob.glob(base + "*/" + name):
+                try:
+                    with open(path) as f:
+                        values[path[len(base):]] = f.read().strip()[:300]
+                except OSError:
+                    pass
+        found[base] = values
+    return found
+
+
+def hurry(before=None):
+    changed = {}
+    for base in glob.glob("/sys/devices/system/cpu/bus_dcvs/*/"):
+        try:
+            with open(base + "boost_freq") as f:
+                old = f.read().strip()
+            if before is None:
+                with open(base + "available_frequencies") as f:
+                    new = max(f.read().split(), key=int)
+            else:
+                new = before.get(base)
+            if new:
+                put(base + "boost_freq", new)
+                changed[base] = old
+        except (OSError, ValueError):
+            pass
+    return changed
+
+
+def clock(value):
+    try:
+        put(CLOCK, value)
+    except OSError:
+        pass
+
+
 def main(folder):
-    shots, speeds, eyes = [], [], os.path.exists(EYES)
+    shots, speeds, eyes, changed = [], [], os.path.exists(EYES), {}
+
+    def measure(name):
+        time.sleep(1.5)
+        speeds.append({"name": name, **speed(5)})
+        print(f"{name}: GPU {speeds[-1]['gpu']} ms, {speeds[-1]['pictures']} pictures/s")
+
     recorder = Recorder(f"{folder}/head.txt")
     recorder.start()
     try:
         put(EYES, None)
-        notice("Checking the picture: 2 minutes\nLook straight ahead and keep your head still.\nFive dots will show.", 6)
-        time.sleep(7)
-        for where, wait in (("head", 2), ("world", 2)):
+        put(WHY, None)
+        notice("Checking the picture\nThere is nothing to do: look around as you like\nfor a minute and a half. Coloured dots will show.", 6)
+        time.sleep(6.5)
+        for where, count in (("head", 3), ("world", 12)):
             put(PATTERN, where)
-            time.sleep(wait)
-            for _ in range(2):
-                shots.append(shoot(len(shots), folder, pattern=where, moving=False))
-                time.sleep(0.5)
-        notice("Now turn your head left and right,\nthen nod, at a normal speed.", 4)
-        time.sleep(4.5)
-        for _ in range(14):
-            shots.append(shoot(len(shots), folder, pattern="world", moving=True))
-            time.sleep(0.8)
+            time.sleep(1.5)
+            for _ in range(count):
+                shots.append(shoot(len(shots), folder, pattern=where))
+                time.sleep(0.6)
         with open("/dev/shm/q3pattern") as f:
             place = f.read().split()
         put(PATTERN, None)
         recorder.on = False
-        notice("Good. One more minute for the speed test.\nYou can move as you like.", 5)
-        for cameras in (False, True):
-            put(EYES, "" if cameras else None)
-            time.sleep(10 if cameras else 5)
-            for choice in CHOICES:
-                put(OPTIONS, choice + "\n")
-                time.sleep(1.5)
-                speeds.append({"options": choice, "cameras": cameras, **speed(5)})
-                print(f"{'room view' if cameras else 'SteamVR'}, options '{choice}': GPU {speeds[-1]['gpu']} ms, {speeds[-1]['pictures']} pictures/s")
-                if not cameras:
-                    shots.append(shoot(len(shots), folder, options=choice))
-            if cameras:
-                put(OPTIONS, USUAL + "\n")
-                put(STILL, "")
-                time.sleep(1.5)
-                speeds.append({"options": "still picture", "cameras": True, **speed(5)})
-                print(f"room view, picture not renewed: GPU {speeds[-1]['gpu']} ms, {speeds[-1]['pictures']} pictures/s")
+        found = busses()
+        measure("SteamVR")
+        put(EYES, "")
+        time.sleep(8)
+        measure("room view")
+        put(HIDDEN, "")
+        measure("cameras on, picture hidden")
+        put(HIDDEN, None)
+        put(STILL, "")
+        measure("picture not renewed")
+        put(STILL, None)
+        changed = hurry()
+        measure("fast memory")
+        hurry(changed)
+        changed = {}
+        clock("690")
+        measure("GPU at 690 MHz")
+        clock("640")
+        measure("room view again")
         with open(f"{folder}/check.json", "w") as f:
-            json.dump({"shots": shots, "speeds": speeds, "place": place}, f, indent=1)
+            json.dump({"shots": shots, "speeds": speeds, "place": place, "busses": found}, f, indent=1)
         notice("Done, thank you.", 4)
     finally:
         recorder.on = False
-        put(OPTIONS, USUAL + "\n")
-        for path in (PATTERN, STILL, ASK):
+        hurry(changed)
+        for path in (PATTERN, STILL, HIDDEN, ASK):
             put(path, None)
         put(EYES, "" if eyes else None)
+        if os.path.exists(WHY):
+            with open(WHY) as f:
+                print("the capture says: " + f.read().strip())
 
 
 if __name__ == "__main__":
