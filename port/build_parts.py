@@ -6,8 +6,6 @@ import sys
 import tarfile
 from pathlib import Path
 
-import bootanim_pack
-
 PROJECT = Path(__file__).resolve().parent.parent
 BASE = PROJECT / "base"
 LIMIT = 24_000_000
@@ -126,7 +124,6 @@ def main():
     system["etc/q3stone"] = (program("q3stone"), 0o100755)
     system["lib/modules/modules.load.late"] = (("\n".join(keep) + "\n").encode(), 0o100644)
     system.pop("usr/bin/qscreen", None)
-    bootanim_pack.install(system)
 
     folder = PROJECT / "parts"
     for name, blob in (("kernel.gz", gzip.compress(kernel, 9, mtime=0)), ("alpine.gz", alpine),

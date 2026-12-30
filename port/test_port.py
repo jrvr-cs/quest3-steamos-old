@@ -99,28 +99,6 @@ def test_images():
             image.unlink()
 
 
-def test_startup_movie_sound():
-    player = program_file("q3bootanim.py")
-    assert player["settings"]("quest3_log=1") is None
-    assert player["settings"]("q3s_vrauto=0") is None
-    assert player["sound_enabled"]("")
-    assert not player["sound_enabled"]("quest3_basic=1")
-    with tempfile.TemporaryDirectory() as root:
-        steam = Path(root)
-        assert player["source"](steam) is None
-        movie = steam / "steamui" / "movies" / player["MOVIE"]
-        movie.parent.mkdir(parents=True)
-        movie.touch()
-        assert player["source"](steam) == movie
-        command = player["sound_command"](movie)
-        assert command[command.index("-i") + 1] == str(movie)
-        assert command[command.index("-map") + 1] == "0:a:0"
-    service = display_service()
-    compile(service, "q3skms", "exec")
-    assert "etc/q3bootanim.py" in steamos_files()
-    assert service.index("atomic(fd, movie_request, 0)") < service.index("movie.play_sound()")
-
-
 def test_alignment():
     keep = make_image.LENSES
     with tempfile.TemporaryDirectory() as d:
