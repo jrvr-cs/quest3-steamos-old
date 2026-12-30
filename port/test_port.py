@@ -1162,6 +1162,38 @@ def test_sleep_keeps_panels():
             assert (changed, s.undo["crtc"]) == (([], None) if quest3 else ([[[155, [[7, 0]]]]], [155, 7]))
 
 
+def test_larger_disk():
+    keep = q3s_serve.KEEP_FREE, q3s_serve.LARGEST
+    block = q3s_serve.BLOCK
+    with tempfile.TemporaryDirectory() as room:
+        path = os.path.join(room, "disk.img")
+        image = os.urandom(8 * block)
+        Path(path).write_bytes(image)
+        try:
+            q3s_serve.KEEP_FREE, q3s_serve.LARGEST = 0, q3s_serve.GIB + len(image)
+            disk = q3s_serve.Disk(path, grow=True)
+            assert disk.size == len(image) + q3s_serve.GIB and os.stat(path + ".more").st_blocks == 0
+            new = os.urandom(4 * block)
+            disk.write(6 * block, new)
+            disk.write(disk.size - block, new[:block])
+            disk.flush()
+            q3s_serve.KEEP_FREE = 1 << 60
+            again = q3s_serve.Disk(path, grow=True)
+            assert again.size == disk.size and bytes(again.read(5 * block, 6 * block)) == image[5 * block:6 * block] + new + bytes(block)
+            assert bytes(again.read(again.size - block, block)) == new[:block]
+            assert again.valid(again.size - block, block) and not again.valid(again.size, block)
+            assert Path(path).read_bytes() == image
+        finally:
+            q3s_serve.KEEP_FREE, q3s_serve.LARGEST = keep
+    root = steamos_files()["etc/q3s"][0].decode()
+    assert "btrfs filesystem resize max /" in root
+
+
+def test_panel_supply():
+    init = steamos_files()["init"][0].decode()
+    assert init.index("grep -qx display_panel_vsp_en") < init.index('left="msm_drm.ko $left"') < init.index("serial console")
+
+
 def test_direct_start():
     with tempfile.TemporaryDirectory() as d:
         assert "q3s_vrauto" not in make_image.COMMAND["steamos"]

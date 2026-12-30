@@ -90,9 +90,17 @@ SteamVR has to guess where your head will be when a picture lights up, and that 
 
 **Check the picture** in the PC window runs for a minute and a half while SteamVR and position tracking run. There is nothing to do but keep the headset on. It shows coloured dots, saves the finished pictures as they go to the panels together with the head's position, and measures what slows the room view down. The report goes to `logs` on the PC. The room itself is never in it, but whatever SteamVR shows is.
 
+### Screens going dark
+
+If both screens went dark about half a minute after the start: the display driver sometimes started before the supply of the panels was there and went on without it, and the kernel then switched that supply off as unused. The display driver now waits for it. The log says `the panels' supply: enabled, used by 1`.
+
+### Size of SteamOS's disk
+
+SteamOS sees a disk of up to 200 GB, depending on the free space of the PC (20 GB stay free). It lies in `steamos/disk.img`, `disk.img.changes` and `disk.img.more`, which belong together: delete all three or none. `disk.img.more` shows its full size, but takes only as much space as SteamOS uses.
+
 ### Power button
 
-A short press opens or closes the SteamVR menu and does nothing while SteamVR is starting. It does not put the headset to sleep: the button is easily touched while putting the headset on, and sleep used to switch the displays off and on, after which the left one stayed black. Hold it for 2 seconds for the power menu, for 8 seconds to force the headset off. Sleep from Steam's menu still works and keeps the displays powered but dark. `/var/lib/q3s/tapsleep` makes a short press sleep again.
+A short press opens or closes the SteamVR menu and does nothing while SteamVR is starting. It does not put the headset to sleep, because the button is easily touched while putting the headset on. Hold it for 2 seconds for the power menu, for 8 seconds to force the headset off. Sleep from Steam's menu still works and keeps the displays powered but dark. `/var/lib/q3s/tapsleep` makes a short press sleep again.
 
 ### After a sudden restart
 

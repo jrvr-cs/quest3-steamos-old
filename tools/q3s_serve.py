@@ -4,7 +4,8 @@
     q3s_serve.py <rootfs.img>
 
 The image is only read. What the headset writes goes into <rootfs.img>.changes next to it, so SteamOS keeps its settings
-and nothing is written to the headset's own storage. Delete that file to start over with a fresh SteamOS.
+and nothing is written to the headset's own storage. What does not fit into the image goes into <rootfs.img>.more, which
+takes only as much space on the PC as SteamOS uses. Delete both files to start over with a fresh SteamOS.
 The headset's whole log goes to quest3s/logs/<date>-steamos/kernel.log while it runs.
 
 Looks for the headset on every network link of this PC until it answers, then serves until the headset restarts.
@@ -13,6 +14,7 @@ Needs no administrator rights: Windows gives every link an IPv6 address by itsel
 import hashlib
 import mmap
 import os
+import shutil
 import socket
 import struct
 import sys
@@ -25,15 +27,29 @@ REQUEST, REPLY = struct.Struct('>IIQQI'), struct.Struct('>IIQ')
 READ, WRITE, DISCONNECT, FLUSH = 0, 1, 2, 3
 EIO, EINVAL = 5, 22
 BLOCK = 4096
+GIB = 1 << 30
+KEEP_FREE, LARGEST = 20 * GIB, 200 * GIB
+
+
+def sparse(file):
+    if os.name != 'nt':
+        return True
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    control = ctypes.WinDLL('kernel32', use_last_error=True).DeviceIoControl
+    control.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID)
+    control.restype = wintypes.BOOL
+    return bool(control(msvcrt.get_osfhandle(file.fileno()), 0x900C4, None, 0, None, 0, ctypes.byref(wintypes.DWORD()), None))
 
 
 class Disk:
     """The image plus the changes: a file of records, 8 bytes block number + the block. A block has one record."""
     RECORD = 8 + BLOCK
 
-    def __init__(self, path):
+    def __init__(self, path, grow=False):
         with open(path, 'rb') as f:
-            self.size = os.fstat(f.fileno()).st_size
+            self.size = self.base = os.fstat(f.fileno()).st_size
             self.image = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         open(path + '.changes', 'ab').close()
         self.changes = open(path + '.changes', 'r+b')
@@ -43,11 +59,41 @@ class Disk:
         for n in range(self.count):
             self.changes.seek(n * self.RECORD)
             self.where[struct.unpack('>Q', self.changes.read(8))[0]] = n
+        self.more = None
+        if grow or os.path.exists(path + '.more'):
+            self.extend(path + '.more', grow)
+
+    def extend(self, path, grow):
+        open(path, 'ab').close()
+        self.more = open(path, 'r+b', buffering=0)
+        have = os.path.getsize(path)
+        room = shutil.disk_usage(os.path.dirname(os.path.abspath(path))).free - KEEP_FREE
+        want = min(LARGEST - self.base, room) // GIB * GIB
+        if grow and want > have:
+            try:
+                if sparse(self.more):
+                    self.more.truncate(want)
+                    have = want
+                else:
+                    print('the disk stays as it is: this drive cannot hold a file with gaps', flush=True)
+            except OSError as e:
+                print('the disk stays as it is:', e, flush=True)
+        self.size = self.base + have // BLOCK * BLOCK
 
     def valid(self, offset, length):
         return offset % BLOCK == 0 and length % BLOCK == 0 and offset + length <= self.size
 
     def read(self, offset, length):
+        if offset + length > self.base:
+            inside = max(0, self.base - offset)
+            self.more.seek(offset + inside - self.base)
+            rest = bytearray()
+            while len(rest) < length - inside:
+                piece = self.more.read(length - inside - len(rest))
+                if not piece:
+                    raise OSError('the disk file is shorter than it was')
+                rest += piece
+            return bytes(self.read(offset, inside)) + rest if inside else rest
         data = self.image[offset:offset + length]
         changed = [b for b in range(offset // BLOCK, (offset + length) // BLOCK) if b in self.where] if self.where else []
         if changed:
@@ -59,6 +105,13 @@ class Disk:
         return data
 
     def write(self, offset, data):
+        if offset + len(data) > self.base:
+            inside = max(0, self.base - offset)
+            self.more.seek(offset + inside - self.base)
+            rest = memoryview(data)[inside:]
+            while rest:
+                rest = rest[self.more.write(rest):]
+            data = data[:inside]
         for at in range(0, len(data), BLOCK):
             b = (offset + at) // BLOCK
             n = self.where.get(b, self.count)
@@ -71,6 +124,8 @@ class Disk:
     def flush(self):
         self.changes.flush()
         os.fsync(self.changes.fileno())
+        if self.more:
+            os.fsync(self.more.fileno())
 
 
 def answer(disk, link):
@@ -95,7 +150,11 @@ def answer(disk, link):
     elif not disk.valid(offset, length):
         error = EIO
     elif kind == READ:
-        data = disk.read(offset, length)
+        try:
+            data = disk.read(offset, length)
+        except OSError as e:
+            print(e, flush=True)
+            error = EIO
     else:
         try:
             disk.write(offset, written)
@@ -216,7 +275,8 @@ def find(port=PORT, pause=0.5):
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    disk = Disk(sys.argv[1])
+    disk = Disk(sys.argv[1], grow=True)
+    print(f'{disk.size / GIB:.0f} GB for SteamOS', flush=True)
     print(f'{disk.count * BLOCK >> 20} MiB of changes, waiting for the headset', flush=True)
     link = find()
     print(f'{time.strftime("%X")} connected', flush=True)

@@ -25,7 +25,7 @@ def main():
     out.mkdir(exist_ok=True)
     disk, index, bundle = out / "disk.img", out / "rootfs.img.caibx", out / "bundle.raucb"
     if disk.exists():
-        sys.exit(f"{disk} exists already. Delete it and disk.img.changes to start again.")
+        sys.exit(f"{disk} exists already. Delete it, disk.img.changes and disk.img.more to start again.")
     if shutil.disk_usage(out).free < SPACE:
         sys.exit("25 GB of free space are needed")
     try:

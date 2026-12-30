@@ -2132,10 +2132,10 @@ index 628410b..d217f80 100644
  bt 0; sleep 1
  exec /usr/bin/q3sbtattach /dev/ttyHS0 8
 diff --git a/quest3s/init-ramtest b/quest3s/init-ramtest
-index 00d996e..7e42799 100644
+index 00d996e..da20b5b 100644
 --- a/quest3s/init-ramtest
 +++ b/quest3s/init-ramtest
-@@ -17,14 +17,22 @@ exec </dev/null >/dev/kmsg 2>&1
+@@ -17,27 +17,56 @@ exec </dev/null >/dev/kmsg 2>&1
  L() { echo "q3s: $*"; }
  arg() { tr ' ' '\n' < /proc/cmdline | sed -n "s/^$1=//p"; }
  own=$(arg q3s_storage)
@@ -2159,16 +2159,48 @@ index 00d996e..7e42799 100644
  # insmod ignores driver options on the kernel command line, and the bootloader names the panel there: without it msm_drm
  # sets up its default panel, not the one in this headset. The only other ones, qcom_dload_mode's, turn on crash dumps.
  panel=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^msm_drm\.//p')
-@@ -37,6 +45,8 @@ while [ -n "$left" ] && [ "$n" != "$(echo $left | wc -w)" ]; do
-   left=$again
- done
+-while [ -n "$left" ] && [ "$n" != "$(echo $left | wc -w)" ]; do
+-  n=$(echo $left | wc -w); again=""
+-  for m in $left; do
+-    o=""; [ $m = msm_drm.ko ] && o=$panel
+-    insmod $m $o 2>/dev/null || again="$again $m"
++load() {
++  n=-1
++  while [ -n "$left" ] && [ "$n" != "$(echo $left | wc -w)" ]; do
++    n=$(echo $left | wc -w); again=""
++    for m in $left; do
++      o=""; [ $m = msm_drm.ko ] && o=$panel
++      insmod $m $o 2>/dev/null || again="$again $m"
++    done
++    left=$again
+   done
+-  left=$again
+-done
++}
++# Quest 3: the display driver looks for the panels' supply by its name. When that is not there yet it goes on without, and 30 s after
++# the start the kernel switches the supply off, because nobody uses it: both screens go dark. So the display driver comes last.
++if [ -e /etc/quest3 ]; then
++  left=$(echo " $(echo $left) " | sed 's/ msm_drm.ko / /'); load
++  i=0; until cat ${REGULATORS:-/sys/class/regulator}/*/name 2>/dev/null | grep -qx display_panel_vsp_en; do
++    i=$((i + 1)); [ $i -gt 50 ] && { L "the panels' supply is missing: the screens may go dark"; break; }; sleep 0.1
++  done
++  left="msm_drm.ko $left"
++fi
++load
  cd /; L "$(wc -l < /proc/modules) drivers loaded, not loaded:${left:- none}"
 +now=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_time=//p' | tail -n 1)
 +[ -z "$now" ] || { date -u -s @$((now + $(cut -d. -f1 /proc/uptime))) > /dev/null; L "clock from the PC: $(date -u)"; }
  led blue; sleep 2; mdev -s
++[ ! -e /etc/quest3 ] || for r in /sys/class/regulator/*; do
++  [ "$(cat $r/name)" = display_panel_vsp_en ] || continue
++  L "the panels' supply: $(cat $r/state), used by $(cat $r/num_users)"
++  # nobody has it after all: without its driver the kernel cannot switch it off either
++  [ "$(cat $r/num_users)" != 0 ] || { echo soc:display_panel_vsp_en > /sys/bus/platform/drivers/qti-reg-fixed-voltage/unbind; L "the panels' supply is left on"; }
++done
  
  M=/sys/bus/platform/devices/a600000.ssusb/mode
-@@ -50,10 +60,11 @@ G=/sys/kernel/config/usb_gadget/g1
+ i=0; while [ ! -e $M ] && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
+@@ -50,10 +79,11 @@ G=/sys/kernel/config/usb_gadget/g1
  mkdir -p $G/strings/0x409 $G/configs/c.1/strings/0x409 $G/functions/acm.usb0
  echo 0x1d6b > $G/idVendor; echo 0x0104 > $G/idProduct; echo 0x0200 > $G/bcdUSB; echo 0x02 > $G/bDeviceClass
  echo q3s-ramtest > $G/strings/0x409/serialnumber; echo "Quest 3S serial console" > $G/strings/0x409/product
@@ -2182,7 +2214,7 @@ index 00d996e..7e42799 100644
    N=$G/functions/ncm.usb0; mkdir $N; echo 02:51:33:53:00:01 > $N/dev_addr; echo 02:51:33:53:00:02 > $N/host_addr
    echo 50 > $N/qmult   # 100 requests: with none left the kernel drops the timer that sends the last packets (patches/q3s-ncm-lost-timer.patch)
    ln -s $N $G/configs/c.1/
-@@ -70,6 +81,15 @@ if [ -e /lib/firmware/a740v3_sqe.fw ]; then
+@@ -70,6 +100,15 @@ if [ -e /lib/firmware/a740v3_sqe.fw ]; then
  fi
  
  # What stock Quest OS hides from a non-root shell: /tmp/report.tgz (over serial: base64 /tmp/report.tgz)
@@ -2198,7 +2230,7 @@ index 00d996e..7e42799 100644
  mkdir /tmp/report; cd /tmp/report
  cp /sys/firmware/fdt fdt.dtb
  for f in cmdline bootconfig modules interrupts iomem partitions; do cat /proc/$f > $f; done
-@@ -106,11 +126,14 @@ old_names() {
+@@ -106,11 +145,14 @@ old_names() {
  
  steamos() {
    # Wi-Fi, sound, cameras, video, SyncBoss, when the image has their firmware (--add). q3s-sound.service starts the ADSP.
@@ -2548,10 +2580,10 @@ index bd0df06..cc2f0fc 100644
 +done
  while :; do ( in_android /vendor/bin/q3stone - 0.1 ) < $P 2>&1 | grep -E "refused|: -"; done
 diff --git a/quest3s/steamos-root.sh b/quest3s/steamos-root.sh
-index c063aa0..c431326 100644
+index c063aa0..f875578 100644
 --- a/quest3s/steamos-root.sh
 +++ b/quest3s/steamos-root.sh
-@@ -2,6 +2,12 @@
+@@ -2,9 +2,24 @@
  # right before it hands over to systemd ($NR = the new root, log = its log function). That file is also the mark by which
  # the Quest 2 scripts know that they run on a Quest 3S.
  Q=$NR/opt/q3s; W=$NR/etc/systemd/system; mkdir -p $Q/firmware $Q/modules
@@ -2564,7 +2596,19 @@ index c063aa0..c431326 100644
  
  # On a disk that cannot be written the port leaves its fix-ups out, and Valve's own hardware services would start.
  [ "$ROOTMODE" = rw ] || fail "Quest 3S: the disk is not writable"
-@@ -36,6 +42,10 @@ done
++# The PC's program makes the disk larger than Valve's image; SteamOS's part of it grows along.
++if [ -e /etc/quest3 ]; then
++  have=$(df -k $NR | awk 'END { print int($(NF-4) / 1048576) }'); disk=$(($(cat /sys/block/nbd0/size) / 2097152))
++  if [ $disk -gt $((have + 1)) ]; then
++    log "Quest 3: SteamOS's disk grows from $have to $disk GB"
++    chroot $NR /usr/bin/btrfs filesystem resize max / 2>&1 | while read -r l; do log "Quest 3: $l"; done
++  fi
++  log "Quest 3: SteamOS's disk: $(df -h $NR | tail -n 1 | tr -s ' ')"
++fi
+ # Valve's: the USB port's functions (SteamOS's disk hangs on that cable), updates, boot partitions, swap (it would go to the PC).
+ for u in usb-gadget.service usb-gadget-init.service usb-gadget.target rauc.service atomupd.service steamos-boot.service \
+          swapfile.service home-swapfile.swap systemd-growfs-root.service; do ln -sf /dev/null $W/$u; done
+@@ -36,6 +51,10 @@ done
  # The first two give the USB port a new function, and SteamOS's disk hangs on that cable. The desktop starts the others: they
  # load Quest 2 drivers and firmware and set up its Bluetooth chip.
  for f in q3susbpc q3spcvr q3swifi q3saudio q3sbt q3sfw; do printf '#!/bin/sh\necho "not on the Quest 3S"\n' > $NR/usr/bin/$f; chmod 755 $NR/usr/bin/$f; done
@@ -2575,7 +2619,7 @@ index c063aa0..c431326 100644
  mkdir -p $NR/var/lib/q3s; : > $NR/var/lib/q3s/nometabus   # the port's VR profile never lets the GPU sleep
  # SteamVR: 90 Hz, a sharper picture (the Quest 2 has 72 Hz and 65 %) and the 3S's own controllers. Who chose something else keeps it.
  # defaults185 and defaults268 are the port's marks: without them its first start deletes panelscale. sleepnomute: a restart during
-@@ -157,8 +167,23 @@ ln -sf ../q3s-adb.service $W/multi-user.target.wants/
+@@ -157,8 +176,23 @@ ln -sf ../q3s-adb.service $W/multi-user.target.wants/
  
  mkdir -p $W/sysinit.target.wants; ln -sf ../q3s-console.service ../q3s-watch.service $W/sysinit.target.wants/
  # Sound: the DSP plays only for Qualcomm's Android libraries, so a small Android root (--add, /android) holds them.
@@ -2601,7 +2645,7 @@ index c063aa0..c431326 100644
    cat > $W/q3s-sound.service <<'UNIT'
  [Unit]
  Description=Quest 3S: audio DSP and speakers
-@@ -171,6 +196,7 @@ RestartSec=10
+@@ -171,6 +205,7 @@ RestartSec=10
  StartLimitBurst=3
  UNIT
    ln -sf ../q3s-sound.service $W/multi-user.target.wants/
@@ -2659,3 +2703,48 @@ index 37d7461..243a3f9 100644
      try:
          while answer(disk, link):
              pass
+diff --git a/tools/test_quest3s.py b/tools/test_quest3s.py
+index d43e4e6..a07f8c6 100644
+--- a/tools/test_quest3s.py
++++ b/tools/test_quest3s.py
+@@ -519,25 +519,38 @@ def test_disk():
+         assert open(path, "rb").read() == image
+ 
+ 
+-def load(order, deps):
++def load(order, deps, quest3=False, supply=True):
+     """Run the loop with a fake insmod that refuses a driver until everything it needs is loaded."""
+-    loop = INIT[INIT.index("cd /lib/modules;"):INIT.index('cd /; L "')].replace("cd /lib/modules;", "").replace("/proc/cmdline", "cmdline")
++    loop = INIT[INIT.index("cd /lib/modules;"):INIT.index('cd /; L "')].replace("cd /lib/modules;", "").replace("/proc/cmdline", "cmdline").replace("/etc/quest3", "quest3").replace("sleep 0.1", ":")
+     with tempfile.TemporaryDirectory() as d:
+         open(d + "/modules.load.recovery", "w", newline="\n").write("\n".join(order) + "\n")
+         open(d + "/deps", "w", newline="\n").write("".join(f"{m}:{' '.join(x)}\n" for m, x in deps.items()))
+         open(d + "/cmdline", "w", newline="\n").write("quiet msm_drm.dsi_display0=meta,panel_x: qcom_dload_mode.download_mode=1\n")
++        if quest3:
++            loop = loop[loop.index("panel=$("):]
++            loop = "left=$(cat modules.load.recovery); " + loop
++            open(d + "/quest3", "w").close()
++            os.makedirs(d + "/regulator/regulator.1")
++            if supply:
++                open(d + "/regulator/regulator.1/name", "w").write("display_panel_vsp_en\n")
++            loop = 'L() { echo "$*" >> said; }; REGULATORS=regulator\n' + loop
+         fake = 'insmod() { [ -z "$2" ] || echo "$*" >> opts; for x in $(sed -n "s/^$1://p" deps); do case " $ok " in *" $x "*) ;; *) return 1;; esac; done; ok="$ok $1"; }\nok=""\n'
+         r = subprocess.run(["sh", "-c", fake + loop + 'echo "$ok"; echo "$left"'], cwd=d, capture_output=True, text=True, timeout=100)
+         assert r.returncode == 0, r.stderr
+         ok, left = r.stdout.split("\n")[:2]
+         opts = set(open(d + "/opts").read().split("\n")) - {""} if os.path.exists(d + "/opts") else set()
+         assert opts == ({"msm_drm.ko dsi_display0=meta,panel_x:"} if "msm_drm.ko" in order else set()), opts
++        if quest3:
++            assert os.path.exists(d + "/said") != supply
+         return ok.split(), left.split()
+ 
+ 
+ def test_loop():
+     ok, left = load(["c.ko", "b.ko", "x.ko", "a.ko"], {"a.ko": [], "b.ko": ["a.ko"], "c.ko": ["b.ko"], "x.ko": ["gone.ko"]})
+     assert ok == ["a.ko", "b.ko", "c.ko"] and left == ["x.ko"], (ok, left)
++    for supply in (True, False):   # the Quest 3's display driver after everything else, and what needs it after that
++        ok, left = load(["needs-drm.ko", "msm_drm.ko", "fixed.ko", "late.ko"], {"needs-drm.ko": ["msm_drm.ko"], "late.ko": ["fixed.ko"]}, True, supply)
++        assert ok == ["fixed.ko", "late.ko", "msm_drm.ko", "needs-drm.ko"] and not left, (ok, left)
+     assert load(["a.ko", "msm_drm.ko", "qcom-dload-mode.ko"], {"a.ko": []})[1] == []   # only the display driver gets its option
+ 
+ 
