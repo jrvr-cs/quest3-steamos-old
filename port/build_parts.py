@@ -117,7 +117,7 @@ def main():
     lost = [m for m in TRACKING if m not in have]
     if lost:
         sys.exit("this kernel lacks: " + " ".join(lost))
-    for name in ("q3extras", "q3headcal", "q3tracking", "q3room", "q3view", "q3memory"):
+    for name in ("q3extras", "q3headcal", "q3tracking", "q3room", "q3view", "q3memory", "q3ahead"):
         system[f"etc/{name}"] = (text(PROJECT / "port" / name), 0o100755)
     system["etc/q3loading"] = (text(PROJECT / "port" / "q3loading"), 0o100755)
     system["etc/q3movie"] = (text(PROJECT / "port" / "q3movie"), 0o100755)

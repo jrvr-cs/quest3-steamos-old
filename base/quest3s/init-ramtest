@@ -144,10 +144,10 @@ old_names() {
 }
 
 view() { echo -r 180 -e $(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_shift=//p' | tail -n 1) -T $(tr ' ' '\n' < /proc/cmdline | sed -n 's/^quest3_tilt=//p' | tail -n 1); }
-# Quest 3: a line of text until SteamOS's own loading picture. The log instead with quest3_log=1, or when the start takes too long here.
+# Quest 3: dark until SteamOS's start video. The log instead with quest3_log=1, or when the start takes too long here.
 start_screen() {
   if grep -qE 'quest3_log=1|q3s_vrauto=0' /proc/cmdline; then /bin/qscreen $(view) -k > /tmp/qscreen.log 2>&1 & return; fi
-  printf '\n   SteamOS is starting\n' | /bin/qscreen $(view) -s 3 -c 24 -n 3 > /tmp/qscreen.log 2>&1 & SCREEN=$!
+  echo | /bin/qscreen $(view) > /tmp/qscreen.log 2>&1 & SCREEN=$!
   ( sleep 60; [ -x /bin/qscreen ] || exit; kill $SCREEN; exec /bin/qscreen $(view) -k > /tmp/qscreen.log 2>&1 ) &
 }
 

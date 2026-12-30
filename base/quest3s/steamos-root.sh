@@ -195,6 +195,10 @@ if [ -d /android ] || { [ -e /etc/quest3 ] && ! grep -q quest3_basic=1 /proc/cmd
     ln -sf ../q3s-startmovie.service $W/multi-user.target.wants/
     printf '[Unit]\nDescription=Quest 3: loading picture\nDefaultDependencies=no\nAfter=local-fs.target\n[Service]\nType=oneshot\nExecStart=/opt/q3s/loading\n' > $W/q3s-loading.service
     ln -sf ../q3s-loading.service $W/sysinit.target.wants/
+    # the tracker's files and the start video come over the cable while SteamOS starts
+    cp /etc/q3ahead $Q/ahead; chmod 755 $Q/ahead; rm -f $NR/run/q3s-ahead.ready /run/q3s-ahead.ready
+    printf '[Unit]\nDescription=Quest 3: files of the head tracker, read ahead\nDefaultDependencies=no\nAfter=local-fs.target\n[Service]\nExecStart=/opt/q3s/ahead\nRemainAfterExit=yes\n' > $W/q3s-ahead.service
+    ln -sf ../q3s-ahead.service $W/sysinit.target.wants/
     # position tracking from the start, the boundary with the switch for the colour cameras, and their picture in SteamVR
     cp /etc/q3room $Q/room; cp /etc/q3view $Q/view; cp /etc/q3memory $Q/memory; chmod 755 $Q/room $Q/view $Q/memory
     printf '[Unit]\nDescription=Quest 3: memory for games\n[Service]\nExecStart=/opt/q3s/memory\nRestart=on-failure\nRestartSec=20\nStandardOutput=null\n' > $W/q3s-memory.service

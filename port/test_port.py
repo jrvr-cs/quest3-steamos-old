@@ -1580,8 +1580,88 @@ def test_start_video():
         assert abs((right[0] + right[-1]) / 2 - (1032 + 144)) < 4 and abs((left[0] + left[-1]) / 2 - (2064 + 1032 - 144)) < 4, (right[0], right[-1], left[0], left[-1])
         early = space["Movie"](clip, fresh(), pitch, 144, 21.0, sound=voice)
         early.close()
-        assert early.process.returncode is not None and not early.thread.is_alive() and voice.stop.is_set()
-        assert space["shape"](clip) == (800, 500)
+        assert (early.process is None or early.process.returncode is not None) and not early.thread.is_alive() and voice.stop.is_set()
+        assert space["shape"](clip) == (800, 500) and space["shape"]("/x/steamframe_startup_450x450.webm") == (562, 562)
+        ready = folder + "/prepared"
+        assert space["prepare"](clip, 144, 21.0, ready) == 15
+        whole = space["Cache"](clip, 144, 21.0, ready)
+        assert whole.count == 15 and whole.sound == b"" and len(list(whole.frames())) == 15
+        for wrong in ((clip, 140, 21.0, ready), (clip, 144, 20.0, ready), (clip, 144, 21.0, folder + "/none")):
+            try:
+                space["Cache"](*wrong)
+                raise AssertionError(wrong)
+            except (ValueError, OSError):
+                pass
+        buffers = fresh()
+        quick = space["Movie"](clip, buffers, pitch, 144, 21.0, sound=None, cache=ready)
+        order, end = [], time.monotonic() + 60
+        while not quick.over and time.monotonic() < end:
+            step = quick.step(time.monotonic())
+            if step:
+                order.append(step[0])
+                if len(order) == 5:
+                    again = bytes(buffers[step[0]][0])
+                quick.release(step[1])
+            else:
+                time.sleep(0.002)
+        quick.close()
+        quick.close()
+        assert len(order) == 15 and quick.process is None and again == picture
+    with tempfile.TemporaryDirectory() as folder:
+        pipe = folder + "/sound"
+        os.mkfifo(pipe)
+        voice = space["Sound"].__new__(space["Sound"])
+        voice.ready, voice.go, voice.stop, voice.pipe = threading.Event(), threading.Event(), threading.Event(), pipe
+        data = bytes([1, 2]) * 19200
+        assert voice.direct(data) is False
+        heard = []
+
+        def speaker():
+            with open(pipe, "rb", buffering=0) as f:
+                while part := f.read(3840):
+                    heard.append(part)
+                    time.sleep(0.002)
+        ear = threading.Thread(target=speaker)
+        ear.start()
+        time.sleep(0.2)
+        player = threading.Thread(target=voice.direct, args=(data,))
+        player.start()
+        assert voice.ready.wait(5) and not any(b"".join(heard))
+        voice.go.set()
+        player.join(10)
+        ear.join(10)
+        assert b"".join(heard).lstrip(b"\0") == data
+
+
+def test_tracking_starts_early():
+    files = steamos_files()
+    code, root, inner = files["etc/q3ahead"][0].decode(), files["etc/q3s"][0].decode(), files["etc/q3tracker/island-inner.sh"][0].decode()
+    assert "../q3s-ahead.service $W/sysinit.target.wants/" in root and "/run/q3s-ahead.ready" in inner and "/run/q3s-ahead.ready" in code
+    assert "SteamOS is starting" not in files["init"][0].decode()
+    space, q3hold = {"__name__": "ahead"}, program("q3hold")
+    exec(compile(code, "q3ahead", "exec"), space)
+    assert space["LIST"] == q3hold.LIST and space["META"] == q3hold.META
+    with tempfile.TemporaryDirectory() as folder:
+        for name, size in (("lib/a.so", 3 << 20), ("lib/unused.so", 2 << 20), ("etc/small.json", 100), ("etc/model.ptl", 1 << 20), ("vendor/dsp/cdsp/chip.so", 1 << 20)):
+            path = Path(folder, name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(os.urandom(size))
+        sizes = space["files"](folder)
+        first, later = space["plan"](sizes, {})
+        assert len(first) == 5 and not later
+        hold = q3hold.Hold()
+        info = os.stat(folder + "/lib/a.so")
+        hold.names[info.st_dev, info.st_ino] = "/lib/a.so"
+        hold.maps[info.st_dev, info.st_ino] = 0, {0, 1, 2, 100}
+        hold.names[1, 2] = "/lib/gone.so"
+        hold.maps[1, 2] = 0, {5}
+        assert hold.note(folder, folder + "/list") == {"/lib/a.so": [(0, 3), (100, 1)]}
+        first, later = space["plan"](sizes, space["known"](folder + "/list"))
+        assert sorted(first) == [("/etc/small.json", 0, 100), ("/lib/a.so", 0, 3 * 4096), ("/lib/a.so", 100 * 4096, 4096)]
+        assert [n for n, _, _ in later] == ["/vendor/dsp/cdsp/chip.so", "/etc/model.ptl"]
+        assert space["read"](folder, first) == 100 + 4 * 4096
+        Path(folder, "list").write_text("[1]")
+        assert space["known"](folder + "/list") == {}
 
 
 def test_steamvr_stays():

@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 import array
 import ctypes
+import json
 import mmap
 import os
 import sys
@@ -14,6 +15,7 @@ READ, SHARED, FAILED = 1, 1, ctypes.c_void_p(-1).value
 FIRST, PRIORITY = "streamloop", 40
 MOST = 200 << 20
 PAGE = mmap.PAGESIZE
+META, LIST = "/opt/q3s/meta", "/var/lib/q3s/tracker.pages"
 
 
 def say(text):
@@ -59,7 +61,7 @@ def runs(pages):
 
 class Hold:
     def __init__(self, proc="/proc"):
-        self.proc, self.maps, self.size, self.threads = proc, {}, 0, set()
+        self.proc, self.maps, self.size, self.threads, self.names = proc, {}, 0, set(), {}
 
     def file(self, pid, name, pages):
         for path in (name, f"{self.proc}/{pid}/root{name}"):
@@ -80,6 +82,7 @@ class Hold:
             os.close(fd)
         if not self.maps[key]:
             return
+        self.names[key] = name
         at, held = self.maps[key]
         most = -(-info.st_size // PAGE)
         for start, count in runs(p for p in pages - held if p < most):
@@ -89,6 +92,23 @@ class Hold:
             new = set(range(start, start + count)) - held
             held |= new
             self.size += len(new) * PAGE
+
+    def note(self, root=META, path=LIST):
+        used = {}
+        for key, name in self.names.items():
+            try:
+                info = os.stat(root + name)
+            except OSError:
+                continue
+            if (info.st_dev, info.st_ino) == key and self.maps[key] and self.maps[key][1]:
+                used[name] = list(runs(self.maps[key][1]))
+        try:
+            with open(path + ".new", "w") as f:
+                json.dump(used, f)
+            os.replace(path + ".new", path)
+        except OSError:
+            pass
+        return used
 
     def first(self, pid):
         try:
@@ -125,6 +145,7 @@ def main():
         now = hold.size >> 20, len(hold.threads)
         if now != told and time.monotonic() - begun > 60:
             told = now
+            hold.note()
             say(f"{now[0]} MB of the tracker's program files stay in memory, {now[1]} sensor threads go first")
         time.sleep(5 if time.monotonic() - begun < 90 else 60)
 

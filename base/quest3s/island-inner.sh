@@ -97,7 +97,7 @@ start() {   # start <name> <library folders> <program> [arguments]
   local n=$1 lp=$2; shift 2
   watchdog
   ( exec env -i $ENVIRONMENT LD_LIBRARY_PATH=$lp /usr/bin/chroot $R "$@" ) >> $O/$n.log 2>&1 &
-  PID[$n]=$!; log "started $n: $*"; sleep .7
+  PID[$n]=$!; log "started $n: $*"; case $Q3$n in 1*servicemanager) sleep .4 ;; 1*) sleep .15 ;; *) sleep .7 ;; esac
   alive $n || abort "$n ended at once: $(tail -n 5 $O/$n.log)"
 }
 waitlog() {   # waitlog <name> <seconds> <text>
@@ -112,7 +112,11 @@ fuser -v /dev/syncboss* > $O/users.txt 2>&1 && abort "somebody uses the SyncBoss
 fuser -v /dev/video* /dev/media* /dev/cvp* >> $O/users.txt 2>&1 && log "in use by others: $(cat $O/users.txt)"
 
 log "== the Android root"
-cat $(find $M -type f) > /dev/null   # into memory first: the disk is at the end of a USB cable, and Meta's programs have deadlines
+D=$(dirname "$(grep -l cdsp /sys/class/remoteproc/*/name)"); DSP=$SECONDS
+[ -z "$Q3" ] || grep -q running $D/state || { echo 1 > /sys/kernel/boot_cdsp/boot & }   # Quest 3: it starts while the rest gets ready
+# Quest 3: what the programs use has been on its way since the start (port/q3ahead)
+if [ -n "$Q3" ] && [ -e /run/systemd/system ] && systemctl is-active -q q3s-ahead 2>/dev/null; then for i in {1..300}; do [ ! -e /run/q3s-ahead.ready ] || break; sleep .1; done; fi
+[ -e /run/q3s-ahead.ready ] || cat $(find $M -type f) > /dev/null   # into memory first: the disk is at the end of a USB cable, and Meta's programs have deadlines
 mount -t tmpfs -o mode=755 tmpfs $R || abort tmpfs
 mkdir -p $R/{system,system_ext,vendor,odm,product,apex,dev,proc,sys,data,persist,mnt/vendor,tmp,vision/insideout}
 for d in system system_ext vendor odm product apex; do mount -o bind,ro $M/$d $R/$d || abort "$d"; done
@@ -180,8 +184,8 @@ python3 $M/q2logd.py $R/dev/socket/logdw $O/logcat.log > $O/logd.txt 2>&1 & LOGG
 sleep .5; for p in $LOGGERS; do kill -0 $p || abort "the logs do not run, so nobody would see an update: $(cat $O/dmesg.txt $O/logd.txt)"; done
 
 log "== the tracking DSP"
-D=$(dirname "$(grep -l cdsp /sys/class/remoteproc/*/name)")
-grep -q running $D/state || { echo 1 > /sys/kernel/boot_cdsp/boot; sleep 4; }
+if [ -n "$Q3" ]; then for i in {1..60}; do grep -q running $D/state && [ $((SECONDS-DSP)) -ge 2 ] && break; sleep .1; done
+else grep -q running $D/state || { echo 1 > /sys/kernel/boot_cdsp/boot; sleep 4; }; fi
 log "  $(cat $D/state)"
 
 log "== Meta's programs"

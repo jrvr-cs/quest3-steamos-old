@@ -1,0 +1,98 @@
+#!/usr/bin/python3
+import json
+import os
+import sys
+import threading
+import time
+
+META, LIST, CACHE = "/opt/q3s/meta", "/var/lib/q3s/tracker.pages", "/var/lib/q3s/startmovie.cache"
+READY = "/run/q3s-ahead.ready"
+PAGE, PIECE, SMALL = 4096, 1 << 20, 256 << 10
+
+
+def say(text):
+    try:
+        with open("/dev/kmsg", "w") as f:
+            f.write(f"q3s-tracking: {text}\n")
+    except OSError:
+        print(text, flush=True)
+
+
+def files(root):
+    found = {}
+    for folder, _, names in os.walk(root):
+        for name in names:
+            path = os.path.join(folder, name)
+            if os.path.isfile(path) and not os.path.islink(path):
+                found[path[len(root):]] = os.path.getsize(path)
+    return found
+
+
+def plan(sizes, known):
+    if not known:
+        return [(n, 0, s) for n, s in sorted(sizes.items())], []
+    first = [(n, a * PAGE, c * PAGE) for n, parts in known.items() if n in sizes for a, c in parts]
+    first += [(n, 0, s) for n, s in sizes.items() if n not in known and s <= SMALL]
+    chip = lambda n: "/dsp/" in n or "/rfsa/" in n
+    later = [(n, 0, s) for n, s in sizes.items() if n not in known and s > SMALL and (chip(n) or not n.endswith(".so"))]
+    later.sort(key=lambda x: (not chip(x[0]), x[0]))
+    return first, later
+
+
+def read(root, parts, workers=3):
+    work, lock, total = list(reversed(parts)), threading.Lock(), [0]
+
+    def go():
+        while True:
+            with lock:
+                if not work:
+                    return
+                name, at, size = work.pop()
+            try:
+                fd = os.open(root + name, os.O_RDONLY | os.O_CLOEXEC)
+                try:
+                    end = at + size
+                    while at < end:
+                        got = len(os.pread(fd, min(PIECE, end - at), at))
+                        if not got:
+                            break
+                        at += got
+                        with lock:
+                            total[0] += got
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+    threads = [threading.Thread(target=go) for _ in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return total[0]
+
+
+def known(path=LIST):
+    try:
+        with open(path) as f:
+            found = json.load(f)
+        return {n: [(int(a), int(c)) for a, c in parts] for n, parts in found.items()}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def main():
+    begun = time.monotonic()
+    if os.path.exists(CACHE):
+        read("", [(CACHE, 0, os.path.getsize(CACHE))], 1)
+    used = known()
+    first, later = plan(files(META), used) if os.path.isdir(META) else ([], [])
+    size = read(META, first)
+    with open(READY, "w") as f:
+        f.write("ready\n")
+    say(f"{size >> 20} MB of the tracker's files read in {time.monotonic() - begun:.1f} s" + ("" if used else ": all of them, which ones it uses is noted for the next start"))
+    if later:
+        read(META, later, 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
