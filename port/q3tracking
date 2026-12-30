@@ -93,6 +93,9 @@ game() {
 		tail -c 3000000 "$f" > "$d/game/$(echo "${f##*compatdata/}" | tr -c 'A-Za-z0-9.\n' _ | tail -c 90)"
 	done
 	{ ls $steam/steamapps/common; grep -hE '"(appid|name|buildid|StateFlags)"' $steam/steamapps/appmanifest_*.acf; } > $d/steam/installed.txt 2>/dev/null
+	for f in $(ls -t ${Q3_TMP:-/tmp}/q*vrdisplay-*.log 2>/dev/null | head -n 12) ${Q3_TMP:-/tmp}/q*vr*.log $LOGS/vr*.txt $LOGS/vr*.log; do
+		[ ! -f $f ] || tail -c 700000 $f > $d/system/${f##*/}
+	done
 	{ df -h /; free -m; swapon --show; uptime; } > $d/system/memory.txt 2>&1
 	ps -eo pid,ppid,user,stat,pcpu,rss,etimes,args --sort=-rss | cut -c1-300 | head -n 150 > $d/system/programs.txt
 	coredumpctl --no-pager -n 12 list > $d/system/crashes.txt 2>&1

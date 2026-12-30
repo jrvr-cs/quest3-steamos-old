@@ -1311,18 +1311,22 @@ def test_game_report():
         (steam / "logs/vrclient_Some Game.txt").write_text("spaces\n")
         (steam / "logs/vrclient_game.txt").write_text("vr\n")
         (steam / "logs/connection_log.txt").write_text("private\n")
+        Path(room, "tmp").mkdir()
+        Path(room, "tmp/q2vrdisplay-77.log").write_text("ext-image\n")
         Path(room, "home/q2proton/steam-1.log").write_text("err:module\n")
         script = text.replace("/var/log/q3s", f"{room}/logs").replace("/run/q3s", f"{room}/run").replace("/dev/kmsg", "/dev/null")
         script = script.replace("case ${1:-} in", f"send() {{ cp -r \"$1\" {room}/sent; }}\ncase ${{1:-}} in")
         Path(room, "tracking").write_text(script)
-        out = subprocess.run(["bash", f"{room}/tracking", "game"], env={**os.environ, "Q3_HOME": f"{room}/home"}, capture_output=True, text=True, timeout=60)
+        out = subprocess.run(["bash", f"{room}/tracking", "game"], env={**os.environ, "Q3_HOME": f"{room}/home", "Q3_TMP": f"{room}/tmp"}, capture_output=True, text=True, timeout=60)
         sent = {str(p.relative_to(f"{room}/sent")): p.read_text(errors="replace") for p in Path(room, "sent").rglob("*") if p.is_file()}
         assert out.returncode == 0 and "done" in out.stdout, out
         log = next(v for k, v in sent.items() if k.endswith("Player.log"))
         assert log == "Initialize engine STEAMID [STEAMID]\n" and "err:module" in sent["game/steam-1.log"], sent.keys()
         assert sent["steam/console-linux.txt"] and "steam/vrclient_game.txt" in sent and not any("connection" in k for k in sent)
+        assert sent["system/q2vrdisplay-77.log"] == "ext-image\n"
         assert "Some Game" in sent["steam/installed.txt"] and {"system/programs.txt", "system/memory.txt"} <= set(sent)
     assert "PROTON_LOG=+process" in steamos_files()["init.q3s"][0].decode("utf-8", "replace")
+    assert "Q2VR_GAMELINEAR=0" in steamos_files()["init.q3s"][0].decode("utf-8", "replace") and b"/tmp/q3gamelinear" in steamos_files()["usr/share/q3svr/libq2vrdisplay.so"][0]
     assert "'game': ['systemd-run'" in steamos_files()["etc/q3s-remote"][0].decode()
 
 
