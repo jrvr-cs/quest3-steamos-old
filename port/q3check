@@ -19,13 +19,15 @@ MAGIC = 0x51335348
 
 def put(path, text):
     if text is None:
-        if os.path.exists(path):
+        try:
             os.unlink(path)
+        except FileNotFoundError:
+            pass
         return
     with open(path, "w") as f:
+        if not path.startswith("/sys/"):
+            os.fchmod(f.fileno(), 0o644)
         f.write(text)
-    if not path.startswith("/sys/"):
-        os.chmod(path, 0o644)
 
 
 def notice(text, seconds):
